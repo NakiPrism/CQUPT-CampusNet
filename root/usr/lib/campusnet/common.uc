@@ -1,9 +1,11 @@
-// campusnet-ax6000 v2.1.0 common helpers (OpenWrt / ImmortalWrt 25.12 ucode)
+// campusnet-ax6000 v3.0.0 common helpers (OpenWrt / ImmortalWrt 25.12 ucode + rtnl)
 import * as fs from 'fs';
 import { cursor } from 'uci';
 import * as ubus from 'ubus';
+import * as rtnl from 'rtnl';
 
-const VERSION = '2.3.0';
+const VERSION = '3.0.0';
+const MWAN3TRACK_DIR = '/var/run/mwan3track';
 const RUN_DIR = '/var/run/campusnet';
 const STATE_FILE = '/var/run/campusnet/state.json';
 const LOG_FILE = '/var/run/campusnet/campusnet.log';
@@ -270,9 +272,11 @@ function load_config() {
 		mwan3_track_ip: type(g.mwan3_track_ip) == 'array' ? g.mwan3_track_ip : (g.mwan3_track_ip ? [ g.mwan3_track_ip ] : [ 'connect.rom.miui.com', 'www.baidu.com' ]),
 		probe_url: g.probe_url || 'http://connect.rom.miui.com/generate_204',
 		traffic_enabled: g.traffic_enabled == '1',
-		balance_mode: g.balance_mode || 'weighted_rr',
+		balance_mode: g.balance_mode || 'mwan3_native',
 		cake_enabled: g.cake_enabled != '0',
 		cake_diffserv: index([ 'diffserv4', 'besteffort', 'diffserv3' ], g.cake_diffserv) >= 0 ? g.cake_diffserv : 'diffserv4',
+		cake_rtt: index([ '30ms', '50ms', '100ms' ], g.cake_rtt) >= 0 ? g.cake_rtt : '30ms',
+		ipv6_multiwan: g.ipv6_multiwan != '0',
 		default_down_mbit: int(g.default_down_mbit || 50),
 		default_up_mbit: int(g.default_up_mbit || 50),
 		check_interval: int(g.check_interval || 60),
@@ -323,6 +327,91 @@ function read_net_bytes(dev) {
 	return { rx, tx };
 }
 
+// Zero-fork Netlink IPv4 rule + route dump for mwan3 device -> table -> fwmark mapping
+function rtnl_ipv4_rules() {
+	let dev_to_table = {};
+	let table_to_mark = {};
+	try {
+		let rules = rtnl.request(rtnl.const.RTM_GETRULE, rtnl.const.NLM_F_DUMP, { family: rtnl.const.AF_INET }) || [];
+		for (let r in rules) {
+			let tbl = r.table != null ? to_str(r.table) : '';
+			if (!tbl || tbl == '0' || tbl == '253' || tbl == '254' || tbl == '255') continue;
+			if (r.fwmark != null && r.fwmask == 0x3f00 && r.fwmark > 0 && r.fwmark < 0x3d00 && (r.fwmark % 256) == 0) {
+				if (!table_to_mark[tbl]) table_to_mark[tbl] = sprintf('0x%x', r.fwmark);
+			}
+		}
+		if (length(keys(table_to_mark)) > 0) {
+			let routes = rtnl.request(rtnl.const.RTM_GETROUTE, rtnl.const.NLM_F_DUMP, { family: rtnl.const.AF_INET }) || [];
+			for (let rt in routes) {
+				let tbl = rt.table != null ? to_str(rt.table) : '';
+				if (!table_to_mark[tbl] || !rt.oif) continue;
+				if (rt.dst == null || rt.dst == '0.0.0.0/0') {
+					if (!dev_to_table[rt.oif]) dev_to_table[rt.oif] = tbl;
+				}
+			}
+		}
+	} catch (e) {}
+	return { dev_to_table, table_to_mark };
+}
+
+// Zero-fork Netlink global IPv4 & IPv6 address lookup by device name
+function rtnl_dev_addrs(target_dev) {
+	let v4 = '';
+	let v6 = '';
+	if (!target_dev || !is_safe_dev(target_dev)) return { v4, v6 };
+	try {
+		let a4 = rtnl.request(rtnl.const.RTM_GETADDR, rtnl.const.NLM_F_DUMP, { family: rtnl.const.AF_INET }) || [];
+		for (let a in a4) {
+			if ((a.dev == target_dev || a.label == target_dev) && a.address) {
+				let ip = split(to_str(a.address), '/')[0];
+				if (is_valid_ipv4(ip)) { v4 = ip; break; }
+			}
+		}
+		let a6 = rtnl.request(rtnl.const.RTM_GETADDR, rtnl.const.NLM_F_DUMP, { family: rtnl.const.AF_INET6 }) || [];
+		for (let a in a6) {
+			if (a.dev == target_dev && a.address) {
+				let ip6 = split(to_str(a.address), '/')[0];
+				if (!match(ip6, /^(fe80:|fd|fc|::1$)/i)) { v6 = ip6; break; }
+			}
+		}
+	} catch (e) {}
+	return { v4, v6 };
+}
+
+// Zero-fork mwan3track tmpfs telemetry (STATUS, latency ms, packet loss %)
+function read_mwan3track_info(iface) {
+	let dir = MWAN3TRACK_DIR + '/' + iface;
+	let st = trim(fs.readfile(dir + '/STATUS') || '');
+	let latency = 0;
+	let loss = -1;
+	let entries = fs.lsdir(dir);
+	if (type(entries) == 'array') {
+		for (let f in entries) {
+			if (substr(f, 0, 8) == 'LATENCY_' && latency == 0) {
+				let v = int(trim(fs.readfile(dir + '/' + f) || '0'));
+				if (v > 0) latency = v;
+			} else if (substr(f, 0, 5) == 'LOSS_' && loss < 0) {
+				let raw = trim(fs.readfile(dir + '/' + f) || '');
+				if (raw != '') loss = int(raw);
+			}
+		}
+	}
+	return { status: st || 'unknown', latency_ms: latency, loss_pct: loss >= 0 ? loss : 0 };
+}
+
+function list_mwan3_status_fast() {
+	let status = {};
+	let dirs = fs.lsdir(MWAN3TRACK_DIR);
+	if (type(dirs) == 'array') {
+		for (let name in dirs) {
+			if (!is_safe_iface(name)) continue;
+			let st = trim(fs.readfile(MWAN3TRACK_DIR + '/' + name + '/STATUS') || '');
+			if (st) status[name] = st;
+		}
+	}
+	return status;
+}
+
 function resolve_iface_runtime(iface, fallback_dev) {
 	let info = ubus_iface_info(iface);
 	let dev = (info && (info.l3_device || info.device)) || fallback_dev || '';
@@ -330,6 +419,8 @@ function resolve_iface_runtime(iface, fallback_dev) {
 	if (info && type(info['ipv4-address']) == 'array' && length(info['ipv4-address']) > 0) {
 		ip = info['ipv4-address'][0].address || '';
 	}
+	let addrs = dev ? rtnl_dev_addrs(dev) : { v4: '', v6: '' };
+	if (!ip && addrs.v4) ip = addrs.v4;
 	if (!ip && dev && is_safe_dev(dev)) {
 		let r = exec_cmd('ip -4 -o addr show dev ' + shell_quote(dev));
 		let m = match(r.out, /inet[ \t]+([0-9.]+)\//);
@@ -347,7 +438,7 @@ function resolve_iface_runtime(iface, fallback_dev) {
 	}
 	let stats = read_net_bytes(dev);
 	let up = !!(info && info.up);
-	return { iface, dev, ip, mac, carrier, up, uptime: info?.uptime || 0, rx_bytes: stats.rx, tx_bytes: stats.tx };
+	return { iface, dev, ip, ipv6: addrs.v6 || '', mac, carrier, up, uptime: info?.uptime || 0, rx_bytes: stats.rx, tx_bytes: stats.tx };
 }
 
 function discover_base_device(globals) {
@@ -382,13 +473,14 @@ function read_logs(max_lines) {
 }
 
 export {
-	VERSION, RUN_DIR, STATE_FILE, LOG_FILE, PID_FILE, EVENTS_FILE,
+	VERSION, MWAN3TRACK_DIR, RUN_DIR, STATE_FILE, LOG_FILE, PID_FILE, EVENTS_FILE,
 	PRIVATE_DIR, SECRET_DIR, XOR_KEY,
 	to_str, rand_int, self_pid, shell_quote, ensure_dir, exec_cmd,
 	atomic_write, try_lock, release_lock, b64_encode, b64_decode,
 	xor_hex_encode, xor_hex_decode, urlencode, is_valid_ipv4,
 	is_safe_iface, is_safe_dev, is_valid_mac, normalize_mac_colon,
 	normalize_mac_raw, full_account, parse_json_safe, find_slot_conflict,
-	load_config, ubus_iface_info, read_net_bytes, resolve_iface_runtime,
-	discover_base_device, log_msg, read_logs
+	load_config, ubus_iface_info, read_net_bytes, rtnl_ipv4_rules,
+	rtnl_dev_addrs, read_mwan3track_info, list_mwan3_status_fast,
+	resolve_iface_runtime, discover_base_device, log_msg, read_logs
 };

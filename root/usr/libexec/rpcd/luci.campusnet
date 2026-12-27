@@ -1,11 +1,12 @@
 #!/usr/bin/ucode
-// Native rpcd ubus backend v2.2.0 for luci-app-campusnet (OpenWrt / ImmortalWrt 25.12).
+// Native rpcd ubus backend v3.0.0 for luci-app-campusnet (OpenWrt / ImmortalWrt 25.12).
 // Passwords are strictly write-only and never returned in any RPC response.
 import * as fs from 'fs';
 import { cursor } from 'uci';
 import {
 	VERSION, STATE_FILE, PID_FILE, RUN_DIR, to_str, load_config, parse_json_safe,
 	resolve_iface_runtime, discover_base_device, full_account, find_slot_conflict,
+	rtnl_ipv4_rules, read_mwan3track_info,
 	is_safe_iface, is_valid_ipv4, is_valid_mac, try_lock, release_lock,
 	exec_cmd, shell_quote, read_logs, log_msg
 } from '/usr/lib/campusnet/common.uc';
@@ -81,6 +82,7 @@ function build_status() {
 
 	let rows = [];
 	let online_count = 0;
+	let online_v6_count = 0;
 	let total_rx_mbps = 0.0;
 	let total_tx_mbps = 0.0;
 
@@ -88,7 +90,11 @@ function build_status() {
 		let rt = resolve_iface_runtime(l.iface, l.device);
 		let st = snap.lines?.[l.iface] || {};
 		let mw = mwan[l.iface] || 'unknown';
+		let v6_iface = (l.iface == cfg.globals.base_iface) ? 'wan6' : (l.iface + '_6');
+		let mw6 = mwan[v6_iface] || '';
+		let q4 = read_mwan3track_info(l.iface);
 		if (st.status == 'online' || mw == 'online') online_count++;
+		if (mw6 == 'online') online_v6_count++;
 		let rx_mbps = st.rx_mbps || 0;
 		let tx_mbps = st.tx_mbps || 0;
 		total_rx_mbps += rx_mbps;
@@ -111,6 +117,7 @@ function build_status() {
 			up_mbit: l.up_mbit,
 			dev: rt.dev,
 			ip: rt.ip,
+			ipv6: rt.ipv6 || '',
 			mac: rt.mac,
 			carrier: rt.carrier,
 			up: rt.up,
@@ -119,8 +126,11 @@ function build_status() {
 			tx_bytes: rt.tx_bytes || 0,
 			rx_mbps,
 			tx_mbps,
-			rtt_ms: st.rtt_ms || 0,
+			rtt_ms: st.rtt_ms || q4.latency_ms || 0,
 			mwan3: mw,
+			mwan3_v6: mw6,
+			mwan3_latency_ms: q4.latency_ms || 0,
+			mwan3_loss_pct: q4.loss_pct || 0,
 			auth_status: st.status || 'unknown',
 			auth_msg: st.msg || '等待检测',
 			online_uid: st.online_uid || '',
@@ -137,6 +147,7 @@ function build_status() {
 		version: VERSION,
 		base_dev,
 		online_count,
+		online_v6_count,
 		total_count: length(rows),
 		total_rx_mbps,
 		total_tx_mbps,
@@ -177,6 +188,8 @@ const methods = {
 		balance_mode: 'string',
 		cake_enabled: true,
 		cake_diffserv: 'string',
+		cake_rtt: 'string',
+		ipv6_multiwan: true,
 		default_down_mbit: 0,
 		default_up_mbit: 0,
 		check_interval: 0,
@@ -281,7 +294,14 @@ if (method == 'status' || method == 'lines') {
 	push(items, { name: '主物理 WAN 设备', ok: !!fs.stat('/sys/class/net/' + base_dev), detail: base_dev });
 	let mw_tbl = detect_mwan3_table();
 	push(items, { name: 'MWAN3 nftables 表', ok: !!mw_tbl, detail: mw_tbl ? mw_tbl.label : '未检测到 inet mwan3 或 ip mangle（请确认 mwan3 已启动）' });
-	push(items, { name: 'CAKE 内核模块', ok: exec_cmd('tc qdisc help').rc == 0 && !!fs.stat('/sys/module/sch_cake'), detail: 'sch_cake / ifb (' + (cfg.globals.cake_diffserv || 'diffserv4') + ')' });
+	let mwan_map = list_mwan3_status();
+	let v6_on = 0;
+	for (let k in keys(mwan_map)) {
+		if (mwan_map[k] == 'online' && match(k, /(_6$|^wan6$)/)) v6_on++;
+	}
+	push(items, { name: '双栈 IPv6 多线聚合', ok: v6_on > 0, detail: v6_on > 0 ? sprintf('%d 条 IPv6 线路在线', v6_on) : '未检测到在线 IPv6 多线接口' });
+	push(items, { name: 'Netlink / uloop 引擎', ok: length(keys(rtnl_ipv4_rules().dev_to_table)) > 0, detail: 'ucode-mod-rtnl + ucode-mod-uloop (零 fork 规则读取)' });
+	push(items, { name: 'CAKE 内核模块', ok: exec_cmd('tc qdisc help').rc == 0 && !!fs.stat('/sys/module/sch_cake'), detail: 'sch_cake / ifb (' + (cfg.globals.cake_diffserv || 'diffserv4') + ', rtt ' + (cfg.globals.cake_rtt || '30ms') + ')' });
 	push(items, { name: 'Flow Offloading 状态', ok: !offload.active, detail: offload.active ? '已开启（可能绕过 CAKE 队列或 TCP 均衡，建议关闭测试）' : '已关闭（流控与均衡路径完整）' });
 	let has_ssl = exec_cmd('command -v openssl').rc == 0;
 	push(items, { name: 'OpenSSL 凭据加密', ok: has_ssl, detail: has_ssl ? 'AES-256-CBC PBKDF2' : '降级为 0600 隔离存储（建议 apk add openssl-util）' });
@@ -323,6 +343,7 @@ if (method == 'status' || method == 'lines') {
 			base_dev: st.base_dev,
 			daemon_running: st.daemon_running,
 			online_count: st.online_count,
+			online_v6_count: st.online_v6_count,
 			total_count: st.total_count,
 			nft_tables: exec_cmd('nft list tables inet').out,
 			traffic: st.traffic,
@@ -333,6 +354,8 @@ if (method == 'status' || method == 'lines') {
 				balance_mode: st.globals.balance_mode,
 				cake_enabled: st.globals.cake_enabled,
 				cake_diffserv: st.globals.cake_diffserv,
+				cake_rtt: st.globals.cake_rtt,
+				ipv6_multiwan: st.globals.ipv6_multiwan,
 				max_parallel: st.globals.max_parallel,
 				auto_dhcp_recover: st.globals.auto_dhcp_recover,
 			},
@@ -367,6 +390,9 @@ if (method == 'status' || method == 'lines') {
 	if (args.cake_enabled != null) ctx.set('campusnet', 'main', 'cake_enabled', args.cake_enabled ? '1' : '0');
 	if (args.cake_diffserv != null && index([ 'diffserv4', 'besteffort', 'diffserv3' ], args.cake_diffserv) >= 0)
 		ctx.set('campusnet', 'main', 'cake_diffserv', args.cake_diffserv);
+	if (args.cake_rtt != null && index([ '30ms', '50ms', '100ms' ], args.cake_rtt) >= 0)
+		ctx.set('campusnet', 'main', 'cake_rtt', args.cake_rtt);
+	if (args.ipv6_multiwan != null) ctx.set('campusnet', 'main', 'ipv6_multiwan', args.ipv6_multiwan ? '1' : '0');
 	if (args.default_down_mbit != null) ctx.set('campusnet', 'main', 'default_down_mbit', to_str(int(args.default_down_mbit)));
 	if (args.default_up_mbit != null) ctx.set('campusnet', 'main', 'default_up_mbit', to_str(int(args.default_up_mbit)));
 	if (args.check_interval != null) ctx.set('campusnet', 'main', 'check_interval', to_str(int(args.check_interval)));
@@ -700,22 +726,26 @@ if (method == 'status' || method == 'lines') {
 		reply({ ok: false, error: '未找到目标接口设备' });
 		exit(0);
 	}
-	let r = exec_cmd('ip -4 rule');
-	let m = match(r.raw_out, regexp('iif[ \t]+' + rt.dev + '[ \t]+lookup[ \t]+([1-9][0-9]*)'));
-	if (!m) {
+	let tbl = rtnl_ipv4_rules().dev_to_table[rt.dev];
+	if (!tbl) {
+		let r = exec_cmd('ip -4 rule');
+		let m = match(r.raw_out, regexp('iif[ \t]+' + rt.dev + '[ \t]+lookup[ \t]+([1-9][0-9]*)'));
+		if (m) tbl = m[1];
+	}
+	if (!tbl) {
 		reply({ ok: false, error: '未找到该线路的策略路由表' });
 		exit(0);
 	}
 	exec_cmd('ip -4 rule del pref 951');
-	let add = exec_cmd(sprintf('ip -4 rule add pref 951 from %s/32 to %s/32 iif br-lan lookup %s', client, cfg.globals.portal, m[1]));
+	let add = exec_cmd(sprintf('ip -4 rule add pref 951 from %s/32 to %s/32 iif br-lan lookup %s', client, cfg.globals.portal, tbl));
 	if (add.rc != 0) {
 		reply({ ok: false, error: '添加临时门户路由规则失败' });
 		exit(0);
 	}
 	let expires = time() + 1200;
-	fs.writefile(PORTAL_RULE_FILE, sprintf('%J\n', { client, iface, table: m[1], portal: cfg.globals.portal, expires }));
+	fs.writefile(PORTAL_RULE_FILE, sprintf('%J\n', { client, iface, table: tbl, portal: cfg.globals.portal, expires }));
 	exec_cmd('(sleep 1200; ip -4 rule del pref 951 2>/dev/null; rm -f ' + shell_quote(PORTAL_RULE_FILE) + ') </dev/null >/dev/null 2>&1 &');
-	reply({ ok: true, table: m[1], portal: cfg.globals.portal, expires });
+	reply({ ok: true, table: tbl, portal: cfg.globals.portal, expires });
 } else if (method == 'clear_portal') {
 	exec_cmd('ip -4 rule del pref 951');
 	fs.unlink(PORTAL_RULE_FILE);

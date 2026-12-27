@@ -132,10 +132,10 @@ return view.extend({
 		var offload = t.offload || {};
 		var ps = data.portal_select;
 
-		container.appendChild(E('h2', {}, 'CampusNet 聚合 v' + (data.version || '2.2.0') + ' · 运行概览'));
+		container.appendChild(E('h2', {}, 'CampusNet 聚合 v' + (data.version || '3.0.0') + ' · 运行概览'));
 		container.appendChild(E('div', { class: 'cbi-map-descr' },
-			'OpenWrt / ImmortalWrt 25.12 原生并行架构（ucode + nftables + mwan3-nft + CAKE ' +
-			(data.globals?.cake_diffserv || 'diffserv4') + '）· 门户: ' +
+			'OpenWrt / ImmortalWrt 25.12 原生事件驱动架构（ucode + uloop + rtnl + mwan3-nft + CAKE ' +
+			(data.globals?.cake_diffserv || 'diffserv4') + ' ' + (data.globals?.cake_rtt || '30ms') + '）· 门户: ' +
 			(data.globals?.portal || '—') + ' · 主物理 WAN: ' + (data.base_dev || '—')));
 
 		if (data.globals?.require_https && window.location.protocol !== 'https:') {
@@ -166,8 +166,8 @@ return view.extend({
 			style: 'display:grid;grid-template-columns:repeat(auto-fit,minmax(170px,1fr));gap:12px;margin:12px 0;'
 		}, [
 			E('div', { class: 'cbi-section', style: 'padding:12px;margin:0' }, [
-				E('div', { style: 'font-size:12px;opacity:.7' }, '在线线路'),
-				E('div', { style: 'font-size:24px;font-weight:600' }, (data.online_count || 0) + ' / ' + (data.total_count || 0))
+				E('div', { style: 'font-size:12px;opacity:.7' }, '在线线路 (v4 / v6)'),
+				E('div', { style: 'font-size:24px;font-weight:600' }, (data.online_count || 0) + ' / ' + (data.total_count || 0) + (data.online_v6_count > 0 ? (' · v6:' + data.online_v6_count) : ''))
 			]),
 			E('div', { class: 'cbi-section', style: 'padding:12px;margin:0' }, [
 				E('div', { style: 'font-size:12px;opacity:.7' }, '实时聚合吞吐 (下/上)'),
@@ -283,12 +283,14 @@ return view.extend({
 
 			var cakeDown = l.cake_down ? ('↓丢' + l.cake_down.drops) : '↓—';
 			var cakeUp = l.cake_up ? ('↑丢' + l.cake_up.drops) : '↑—';
-			var rttText = l.rtt_ms > 0 ? (' · ' + l.rtt_ms + 'ms') : '';
+			var latMs = l.mwan3_latency_ms || l.rtt_ms || 0;
+			var rttText = latMs > 0 ? (' · ' + latMs + 'ms' + (l.mwan3_loss_pct > 0 ? ('/' + l.mwan3_loss_pct + '%丢') : '')) : '';
+			var v6Tag = l.mwan3_v6 === 'online' ? ' · v6✓' : '';
 			var isPaused = !l.auto_reauth || !l.enabled;
 
 			return E('tr', { class: 'tr' }, [
 				E('td', { class: 'td' }, [E('strong', {}, l.iface), E('div', { style: 'font-size:11px;opacity:.7' }, (l.dev || '—') + ' · ' + fmtUptime(l.uptime))]),
-				E('td', { class: 'td' }, [l.ip || '—', E('div', { style: 'font-size:11px;opacity:.65' }, (l.mwan3 || '—') + rttText)]),
+				E('td', { class: 'td' }, [l.ip || '—', E('div', { style: 'font-size:11px;opacity:.65' }, (l.mwan3 || '—') + rttText + v6Tag)]),
 				E('td', { class: 'td' }, whoNodes),
 				E('td', { class: 'td' }, termNodes),
 				E('td', { class: 'td' }, [statusBadge(l.auth_status), E('div', { style: 'font-size:11px;opacity:.75;margin-top:2px' }, l.auth_msg || '')]),

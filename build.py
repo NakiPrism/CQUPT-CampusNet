@@ -9,12 +9,13 @@ from pathlib import Path
 import argparse, gzip, hashlib, io, shutil, subprocess, tarfile, tempfile, time, zlib
 
 PKG_NAME = 'luci-app-campusnet-ax6000'
-PKG_VERSION = '2.3.0-r1'
-PKG_DESC = 'Native OpenWrt 25.12 CQUPT multi-WAN auth, per-account terminal quota, self-service session manager, weighted nftables balancer and CAKE manager'
+PKG_VERSION = '3.0.0-r1'
+PKG_DESC = 'Native OpenWrt 25.12 CQUPT dual-stack multi-WAN auth, quota, self-service, uloop/rtnl engine, nftables balancer and CAKE manager'
 PKG_LICENSE = 'MIT'
 PKG_MAINTAINER = 'Local'
 DEPENDS = [
     'luci-base', 'ucode', 'ucode-mod-fs', 'ucode-mod-uci', 'ucode-mod-ubus',
+    'ucode-mod-rtnl', 'ucode-mod-uloop',
     'rpcd', 'curl', 'mwan3', 'firewall4', 'nftables',
     'kmod-macvlan', 'kmod-ifb', 'kmod-sched-core', 'kmod-sched-cake', 'tc-tiny',
 ]

@@ -9,7 +9,7 @@ var callSaveGlobal = rpc.declare({
 	params: ['portal', 'portal_port', 'logout_port', 'self_service_url', 'auto_kick_conflict',
 		'auth_protocol', 'program_index', 'page_index',
 		'base_iface', 'base_device', 'macvlan_mode', 'traffic_enabled', 'balance_mode', 'cake_enabled',
-		'cake_diffserv', 'default_down_mbit', 'default_up_mbit', 'check_interval', 'max_parallel',
+		'cake_diffserv', 'cake_rtt', 'ipv6_multiwan', 'default_down_mbit', 'default_up_mbit', 'check_interval', 'max_parallel',
 		'auto_dhcp_recover', 'jitter_max', 'fail_threshold', 'max_backoff', 'require_https', 'enabled']
 });
 var callDiagnose = rpc.declare({ object: 'luci.campusnet', method: 'diagnose' });
@@ -58,15 +58,21 @@ return view.extend({
 
 		var tEnabled = E('input', { type: 'checkbox', checked: g.traffic_enabled ? '' : null });
 		var bMode = E('select', { class: 'cbi-input-select' }, [
-			['weighted_rr', '独立 inet campusnet 加权轮询 (TCP SYN + ct mark)'],
-			['mwan3_native', '仅使用 mwan3-nft 原生策略'],
-		].map(function (o) { return E('option', { value: o[0], selected: o[0] === g.balance_mode ? '' : null }, o[1]); }));
+			['mwan3_native', 'mwan3-nft 原生双栈均衡（推荐：TCP + UDP/QUIC + IPv6 单通零重复）'],
+			['weighted_rr', '独立 inet campusnet 加权轮询（兼容旧版 mwan3 2.12）'],
+		].map(function (o) { return E('option', { value: o[0], selected: o[0] === (g.balance_mode || 'mwan3_native') ? '' : null }, o[1]); }));
 		var cakeEn = E('input', { type: 'checkbox', checked: g.cake_enabled ? '' : null });
 		var cakeDs = E('select', { class: 'cbi-input-select' }, [
 			['diffserv4', 'diffserv4（推荐：游戏/语音/SSH 优先，压低 P95 延迟）'],
 			['besteffort', 'besteffort（纯公平队列）'],
 			['diffserv3', 'diffserv3（3 级优先级）'],
 		].map(function (o) { return E('option', { value: o[0], selected: o[0] === (g.cake_diffserv || 'diffserv4') ? '' : null }, o[1]); }));
+		var cakeRtt = E('select', { class: 'cbi-input-select' }, [
+			['30ms', '30ms（推荐：适配国内校园网/骨干网低延迟）'],
+			['50ms', '50ms（跨省/跨网均衡）'],
+			['100ms', '100ms（默认广域网）'],
+		].map(function (o) { return E('option', { value: o[0], selected: o[0] === (g.cake_rtt || '30ms') ? '' : null }, o[1]); }));
+		var ipv6Mw = E('input', { type: 'checkbox', checked: g.ipv6_multiwan !== false ? '' : null });
 		var downM = E('input', { type: 'number', class: 'cbi-input-text', value: g.default_down_mbit || 50 });
 		var upM = E('input', { type: 'number', class: 'cbi-input-text', value: g.default_up_mbit || 50 });
 
@@ -101,6 +107,8 @@ return view.extend({
 				field('均衡模式', bMode),
 				field('启用 CAKE 上下行队列', cakeEn, '下行自动启用 ingress+ethernet，上行自动启用 ack-filter+ethernet'),
 				field('CAKE 优先级调度模式', cakeDs),
+				field('CAKE 目标 RTT 窗口', cakeRtt, '校园网到国内骨干约 10–30ms，设为 30ms 可更快压制满载排队延迟'),
+				field('新增线路自动启用 IPv6 多线聚合', ipv6Mw, '创建虚拟线时自动配置配套 DHCPv6（唯一 DUID-LL）并加入 mwan3 balanced6'),
 				field('默认每线上下行带宽 (Mbps)', E('div', { style: 'display:flex;gap:8px' }, [downM, upM]), '单条线路可在「线路与认证」里单独覆盖'),
 			]),
 			E('div', { class: 'cbi-section' }, [
@@ -120,7 +128,7 @@ return view.extend({
 								selfUrl.value.trim(), !!autoKick.checked,
 								proto.value, progIdx.value.trim(), pageIdx.value.trim(),
 								baseIface.value.trim(), baseDev.value.trim(), mvMode.value,
-								!!tEnabled.checked, bMode.value, !!cakeEn.checked, cakeDs.value,
+								!!tEnabled.checked, bMode.value, !!cakeEn.checked, cakeDs.value, cakeRtt.value, !!ipv6Mw.checked,
 								parseInt(downM.value, 10) || 50, parseInt(upM.value, 10) || 50,
 								parseInt(interval.value, 10) || 60, parseInt(maxPar.value, 10) || 4,
 								!!autoDhcp.checked, parseInt(jitter.value, 10) || 12,

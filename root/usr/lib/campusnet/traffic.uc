@@ -1,15 +1,13 @@
-// Modern nftables + CAKE traffic manager v2.1.0 for OpenWrt/ImmortalWrt 25.12.
-//   - Parses `nft -j` JSON (zero brittle text regex)
-//   - Exact TCP SYN match (`tcp flags & (fin|syn|rst|ack) == syn`)
-//   - Non-destructive 0x3f00 mark assignment to both `meta mark` and `ct mark`
-//   - Weighted `numgen inc mod W vmap` honoring mwan3 member weights
-//   - Per-line configurable DOWNLOAD (IFB cnqX) and UPLOAD (egress dev) CAKE queues
-//   - Full cleanup of BOTH download IFB and upload egress CAKE qdiscs on disable/remove
-//   - Exposes BOTH download and upload live CAKE stats keyed by logical iface
+// Modern nftables + CAKE traffic manager v3.0.0 for OpenWrt/ImmortalWrt 25.12.
+//   - Zero-fork Netlink (`rtnl`) + tmpfs (`mwan3track`) online member discovery
+//   - Seamless support for both `mwan3-nft` (native inet mwan3 TCP+UDP+IPv6) and `weighted_rr`
+//   - Per-line configurable DOWNLOAD (IFB cnqX) and UPLOAD (egress dev) CAKE queues with tunable RTT (default 30ms)
+//   - Automatic parent physical NIC upload bandwidth scaling across active MACVLAN lines (up to 2400mbit)
 import * as fs from 'fs';
 import { cursor } from 'uci';
 import {
 	to_str, exec_cmd, shell_quote, parse_json_safe, is_safe_dev,
+	rtnl_ipv4_rules, list_mwan3_status_fast,
 	resolve_iface_runtime, discover_base_device, ensure_dir, log_msg
 } from './common.uc';
 
@@ -207,53 +205,62 @@ function reset_all(globals) {
 	reset_cake(base_dev);
 }
 
-function apply_cake_for_line(idx, iface, base_dev, dev, ip, down_mbit, up_mbit, diffserv) {
+function apply_cake_for_line(idx, iface, base_dev, dev, ip, down_mbit, up_mbit, diffserv, rtt) {
 	let ds = diffserv || 'diffserv4';
+	let target_rtt = index(['30ms', '50ms', '100ms'], rtt) >= 0 ? rtt : '30ms';
 	let ifb = IFB_PREFIX + to_str(idx);
-	let sig = sprintf('%s|%s|%s|%d|%d|%s', iface, dev, ip, down_mbit, up_mbit, ds);
+	let sig = sprintf('%s|%s|%s|%d|%d|%s|%s', iface, dev, ip, down_mbit, up_mbit, ds, target_rtt);
 	let tag_file = IFB_STATE + '/' + to_str(idx);
 	let cur_sig = trim(fs.readfile(tag_file) || '');
 
 	if (cur_sig == sig && (down_mbit <= 0 || fs.stat('/sys/class/net/' + ifb))) return;
 	remove_slot(idx);
 
-	// Download CAKE: `ingress` + `ethernet` overhead + `diffserv4` keeps P95 latency tight under load
+	// Download CAKE: `ingress` + `ethernet` + `diffserv4` + tight `rtt 30ms` keeps P95 latency crisp under load
 	if (down_mbit > 0 && is_safe_dev(base_dev)) {
 		exec_cmd('ip link add ' + shell_quote(ifb) + ' type ifb');
 		exec_cmd('ip link set ' + shell_quote(ifb) + ' up');
-		exec_cmd(`tc qdisc replace dev ${shell_quote(ifb)} root handle 1: cake bandwidth ${down_mbit}mbit ${ds} nat dual-dsthost ingress ethernet`);
+		exec_cmd(`tc qdisc replace dev ${shell_quote(ifb)} root handle 1: cake bandwidth ${down_mbit}mbit ${ds} nat dual-dsthost ingress ethernet rtt ${target_rtt}`);
 		exec_cmd(`tc filter add dev ${shell_quote(base_dev)} parent ffff: protocol ip pref ${32000 + idx} u32 match ip dst ${ip}/32 action mirred egress redirect dev ${shell_quote(ifb)}`);
 		fs.writefile(IFB_STATE + '/' + to_str(idx) + '.base', base_dev);
 	}
 
 	// Upload CAKE: `ack-filter` thins redundant TCP ACKs on busy multi-WAN downloads
 	if (up_mbit > 0 && is_safe_dev(dev)) {
-		exec_cmd(`tc qdisc replace dev ${shell_quote(dev)} root handle 1: cake bandwidth ${up_mbit}mbit ${ds} nat dual-srchost ack-filter ethernet`);
+		exec_cmd(`tc qdisc replace dev ${shell_quote(dev)} root handle 1: cake bandwidth ${up_mbit}mbit ${ds} nat dual-srchost ack-filter ethernet rtt ${target_rtt}`);
 		fs.writefile(IFB_STATE + '/' + to_str(idx) + '.updev', dev);
 	}
 	fs.writefile(IFB_STATE + '/' + to_str(idx) + '.iface', iface);
 	fs.writefile(tag_file, sig);
 }
 
-// Universal online member + fwmark discovery from `mwan3 interfaces` + `ip -4 rule`.
-// Works identically on BOTH `mwan3-nft` (`inet mwan3`) and ImmortalWrt `mwan3` (`ip mangle` / iptables-nft),
-// completely immune to opaque `xt` blobs in `nft list chain ip mangle`.
+// Zero-fork online member + fwmark discovery using tmpfs mwan3track + Netlink RTM_GETRULE,
+// with graceful CLI fallback (`mwan3 interfaces` + `ip -4 rule`).
 function discover_online_members(cfg) {
-	let mwan_out = exec_cmd('mwan3 interfaces').raw_out;
+	let fast = list_mwan3_status_fast();
 	let online = {};
-	for (let row in split(to_str(mwan_out), '\n')) {
-		let m = match(row, /^[ \t]*interface[ \t]+([A-Za-z0-9_]+)[ \t]+is[ \t]+online([ \t]|$)/);
-		if (m) online[m[1]] = true;
+	for (let k in keys(fast)) {
+		if (fast[k] == 'online') online[k] = true;
+	}
+	if (length(keys(online)) == 0) {
+		let mwan_out = exec_cmd('mwan3 interfaces').raw_out;
+		for (let row in split(to_str(mwan_out), '\n')) {
+			let m = match(row, /^[ \t]*interface[ \t]+([A-Za-z0-9_]+)[ \t]+is[ \t]+online([ \t]|$)/);
+			if (m) online[m[1]] = true;
+		}
 	}
 
-	let rules_out = exec_cmd('ip -4 rule').raw_out;
-	let dev_to_table = {};
-	let table_to_mark = {};
-	for (let row in split(to_str(rules_out), '\n')) {
-		let md = match(row, /iif[ \t]+([A-Za-z0-9_.-]+)[ \t]+lookup[ \t]+([1-9][0-9]*)/);
-		if (md && !dev_to_table[md[1]]) dev_to_table[md[1]] = md[2];
-		let mm = match(row, /fwmark[ \t]+(0x[0-9a-fA-F]+)\/0x3[fF]00[ \t]+lookup[ \t]+([1-9][0-9]*)/);
-		if (mm && !table_to_mark[mm[2]]) table_to_mark[mm[2]] = lc(mm[1]);
+	let netlink = rtnl_ipv4_rules();
+	let dev_to_table = netlink.dev_to_table;
+	let table_to_mark = netlink.table_to_mark;
+	if (length(keys(dev_to_table)) == 0 || length(keys(table_to_mark)) == 0) {
+		let rules_out = exec_cmd('ip -4 rule').raw_out;
+		for (let row in split(to_str(rules_out), '\n')) {
+			let md = match(row, /iif[ \t]+([A-Za-z0-9_.-]+)[ \t]+lookup[ \t]+([1-9][0-9]*)/);
+			if (md && !dev_to_table[md[1]]) dev_to_table[md[1]] = md[2];
+			let mm = match(row, /fwmark[ \t]+(0x[0-9a-fA-F]+)\/0x3[fF]00[ \t]+lookup[ \t]+([1-9][0-9]*)/);
+			if (mm && !table_to_mark[mm[2]]) table_to_mark[mm[2]] = lc(mm[1]);
+		}
 	}
 
 	let result = [];
@@ -354,7 +361,7 @@ function sync_traffic(cfg) {
 			let up = l ? l.up_mbit : globals.default_up_mbit;
 			// Parent physical NIC carries egress of all MACVLAN children too; never cap it to a single line!
 			let eff_up = (rt.dev == base_dev && length(members) > 1 && total_up > up) ? total_up : up;
-			apply_cake_for_line(i, m.iface, base_dev, rt.dev, rt.ip, down, eff_up, globals.cake_diffserv);
+			apply_cake_for_line(i, m.iface, base_dev, rt.dev, rt.ip, down, eff_up, globals.cake_diffserv, globals.cake_rtt);
 			active_idx[to_str(i)] = true;
 		}
 		for (let i = 0; i < 20; i++) {

@@ -1,7 +1,7 @@
 include $(TOPDIR)/rules.mk
 
 PKG_NAME:=luci-app-campusnet-ax6000
-PKG_VERSION:=2.3.0
+PKG_VERSION:=3.0.0
 PKG_RELEASE:=1
 
 PKG_LICENSE:=MIT
@@ -16,6 +16,7 @@ define Package/luci-app-campusnet-ax6000
   TITLE:=CQUPT multi-WAN auth, quota, self-service, nftables balancer and CAKE manager
   PKGARCH:=all
   DEPENDS:=+luci-base +ucode +ucode-mod-fs +ucode-mod-uci +ucode-mod-ubus \
+    +ucode-mod-rtnl +ucode-mod-uloop \
     +rpcd +curl +mwan3 +firewall4 +nftables \
     +kmod-macvlan +kmod-ifb +kmod-sched-core +kmod-sched-cake +tc-tiny
 endef

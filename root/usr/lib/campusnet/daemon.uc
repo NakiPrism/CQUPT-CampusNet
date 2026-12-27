@@ -1,9 +1,10 @@
 #!/usr/bin/ucode
-// Event-driven, parallel CampusNet AX6000 daemon v2.2.0 (ucode native).
+// Native uloop event-driven, parallel CampusNet AX6000 daemon v3.0.0 (OpenWrt / ImmortalWrt 25.12).
+// - Driven by libubox `uloop` timers & signals (zero busy-sleep polling)
+// - Zero-fork mwan3track tmpfs monitoring + instant traffic/CAKE sync on online-set changes
 // - Runs up to `max_parallel` (default 4) line workers concurrently via worker.uc
-// - Non-blocking staggered scheduling + automatic DHCP self-healing
-// - Tracks live online UID, portal-reported terminal type, RTT (ms), and RX/TX Mbps
 import * as fs from 'fs';
+import * as uloop from 'uloop';
 import {
 	VERSION, RUN_DIR, STATE_FILE, PID_FILE, EVENTS_FILE, to_str, self_pid,
 	ensure_dir, atomic_write, load_config, parse_json_safe, resolve_iface_runtime,
@@ -23,6 +24,9 @@ let line_states = {};
 let rate_samples = {};
 let last_mwan_sig = '';
 let traffic_state = { phase: 'init', active_lines: 0, offload: check_flow_offloading() };
+let cfg = load_config();
+let last_full = 0;
+let last_rate = 0;
 
 function mwan_online_sig(mwan) {
 	let on = [];
@@ -97,7 +101,7 @@ function drain_events() {
 }
 
 // Run a batch of lines concurrently (up to `max_parallel` workers at once)
-function run_batch_parallel(cfg, batch) {
+function run_batch_parallel(cur_cfg, batch) {
 	ensure_dir(WORKER_DIR, 0o700);
 	let handles = [];
 	for (let line in batch) {
@@ -129,29 +133,29 @@ function run_batch_parallel(cfg, batch) {
 	}
 }
 
-function run_cycle(cfg, target_ifaces) {
+function run_cycle(cur_cfg, target_ifaces) {
 	let mwan = list_mwan3_status();
 	let queue = [];
-	for (let line in cfg.lines) {
+	for (let line in cur_cfg.lines) {
 		let st = get_state(line.iface);
 		st.mwan3 = mwan[line.iface] || 'unknown';
 		if (target_ifaces && index(target_ifaces, line.iface) < 0) continue;
-		if (!cfg.globals.enabled) continue;
+		if (!cur_cfg.globals.enabled) continue;
 		push(queue, line);
 	}
 
-	let cap = cfg.globals.max_parallel || 4;
+	let cap = cur_cfg.globals.max_parallel || 4;
 	if (cap < 1) cap = 1;
 	if (cap > 8) cap = 8;
 
 	for (let i = 0; i < length(queue); i += cap) {
 		if (!running) break;
-		run_batch_parallel(cfg, slice(queue, i, i + cap));
+		run_batch_parallel(cur_cfg, slice(queue, i, i + cap));
 		save_snapshot();
 	}
 
 	try {
-		traffic_state = sync_traffic(cfg);
+		traffic_state = sync_traffic(cur_cfg);
 		last_mwan_sig = mwan_online_sig(mwan);
 	} catch (e) {
 		traffic_state = { phase: 'error', error: to_str(e), offload: check_flow_offloading() };
@@ -160,23 +164,23 @@ function run_cycle(cfg, target_ifaces) {
 	save_snapshot();
 }
 
-function run_scheduled(cfg) {
+function run_scheduled(cur_cfg) {
 	let now = time();
 	let due = [];
-	for (let line in cfg.lines) {
+	for (let line in cur_cfg.lines) {
 		let st = line_states[line.iface];
 		if (st && st.scheduled_at > 0 && st.scheduled_at <= now) {
 			push(due, line.iface);
 		}
 	}
-	if (length(due) > 0) run_cycle(cfg, due);
+	if (length(due) > 0) run_cycle(cur_cfg, due);
 }
 
-function sample_rates_only(cfg) {
+function sample_rates_only(cur_cfg) {
 	let changed = false;
 	let mwan = list_mwan3_status();
 	let sig = mwan_online_sig(mwan);
-	for (let line in cfg.lines) {
+	for (let line in cur_cfg.lines) {
 		let st = get_state(line.iface);
 		let next_mw = mwan[line.iface] || 'unknown';
 		if (st.mwan3 != next_mw) {
@@ -192,7 +196,7 @@ function sample_rates_only(cfg) {
 	if (sig != last_mwan_sig) {
 		last_mwan_sig = sig;
 		try {
-			traffic_state = sync_traffic(cfg);
+			traffic_state = sync_traffic(cur_cfg);
 			log_msg('info', sprintf('检测到 mwan3 在线线路变化 (%s)，已即时同步流控', sig || 'none'));
 		} catch (e) {
 			traffic_state = { phase: 'error', error: to_str(e), offload: check_flow_offloading() };
@@ -203,21 +207,8 @@ function sample_rates_only(cfg) {
 	if (changed) save_snapshot();
 }
 
-signal('SIGTERM', () => { running = false; });
-signal('SIGINT', () => { running = false; });
-signal('SIGHUP', () => { reload_cfg = true; dirty_events = true; });
-signal('SIGUSR1', () => { dirty_events = true; });
-
-ensure_dir(RUN_DIR, 0o700);
-ensure_dir(WORKER_DIR, 0o700);
-fs.writefile(PID_FILE, sprintf('%d\n', self_pid()));
-log_msg('info', 'campusnet-ax6000 v' + VERSION + ' 并行守护进程已启动');
-
-let cfg = load_config();
-let last_full = 0;
-let last_rate = 0;
-
-while (running) {
+function tick() {
+	if (!running) return;
 	let now = time();
 	if (reload_cfg) {
 		reload_cfg = false;
@@ -247,8 +238,45 @@ while (running) {
 			last_rate = time();
 		}
 	}
-	sleep(1000);
 }
+
+let tick_timer = null;
+function schedule_tick(delay_ms) {
+	if (!running) return;
+	tick_timer = uloop.timer(delay_ms, () => {
+		if (!running) return;
+		tick();
+		schedule_tick(1000);
+	});
+}
+
+ensure_dir(RUN_DIR, 0o700);
+ensure_dir(WORKER_DIR, 0o700);
+fs.writefile(PID_FILE, sprintf('%d\n', self_pid()));
+log_msg('info', 'campusnet-ax6000 v' + VERSION + ' uloop 事件驱动守护进程已启动');
+
+uloop.init();
+
+uloop.signal('SIGTERM', () => {
+	running = false;
+	uloop.end();
+});
+uloop.signal('SIGINT', () => {
+	running = false;
+	uloop.end();
+});
+uloop.signal('SIGHUP', () => {
+	reload_cfg = true;
+	dirty_events = true;
+	if (tick_timer) tick_timer.set(50);
+});
+uloop.signal('SIGUSR1', () => {
+	dirty_events = true;
+	if (tick_timer) tick_timer.set(50);
+});
+
+schedule_tick(100);
+uloop.run();
 
 try { reset_all(cfg.globals); } catch (e) {}
 fs.unlink(PID_FILE);

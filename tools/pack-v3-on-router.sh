@@ -3,10 +3,10 @@
 # Usage: sh tools/pack-v3-on-router.sh [output.apk]
 set -eu
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
-OUT=${1:-"$ROOT/luci-app-campusnet-ax6000-2.3.0-r1-v3.apk"}
+OUT=${1:-"$ROOT/luci-app-campusnet-ax6000-3.0.0-r1-v3.apk"}
 NAME=luci-app-campusnet-ax6000
-VER=2.3.0-r1
-DEPS="luci-base ucode ucode-mod-fs ucode-mod-uci ucode-mod-ubus rpcd curl mwan3 firewall4 nftables kmod-macvlan kmod-ifb kmod-sched-core kmod-sched-cake tc-tiny"
+VER=3.0.0-r1
+DEPS="luci-base ucode ucode-mod-fs ucode-mod-uci ucode-mod-ubus ucode-mod-rtnl ucode-mod-uloop rpcd curl mwan3 firewall4 nftables kmod-macvlan kmod-ifb kmod-sched-core kmod-sched-cake tc-tiny"
 
 WORK=$(mktemp -d)
 trap 'rm -rf "$WORK"' EXIT

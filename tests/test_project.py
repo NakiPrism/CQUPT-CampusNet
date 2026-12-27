@@ -1,10 +1,10 @@
-"""Offline verification suite for campusnet-ax6000 v2.3.0."""
+"""Offline verification suite for campusnet-ax6000 v3.0.0."""
 import base64, hashlib, io, json, re, tarfile, zlib
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
-EXPECTED_VERSION = '2.3.0'
-EXPECTED_PKGVER = '2.3.0-r1'
+EXPECTED_VERSION = '3.0.0'
+EXPECTED_PKGVER = '3.0.0-r1'
 
 
 def xor_hex(s, key=0x29):
@@ -138,18 +138,32 @@ def test_non_disruptive_and_nft_semantics():
     assert 'ct mark set ct mark |' in tr
     assert 'numgen inc mod' in tr
     assert 'NFT_SIG_FILE' in tr
-    # CAKE download IFB + upload egress + parent NIC multi-line upload scaling (cap 2400mbit)
-    assert 'ingress ethernet' in tr and 'ack-filter ethernet' in tr
+    # CAKE download IFB + upload egress + tunable RTT (default 30ms) + parent NIC multi-line upload scaling (cap 2400mbit)
+    assert 'ingress ethernet rtt ${target_rtt}' in tr and 'ack-filter ethernet rtt ${target_rtt}' in tr
     assert 'tc qdisc del dev' in tr
     assert 'if (total_up > 2400) total_up = 2400;' in tr
     assert 'rt.dev == base_dev && length(members) > 1 && total_up > up' in tr
+    assert 'rtnl_ipv4_rules' in tr and 'list_mwan3_status_fast' in tr
 
-    # Daemon parallel execution + instant traffic sync on mwan3 online set changes
+    # Daemon native uloop event loop + parallel execution + instant traffic sync on mwan3 online set changes
     dm = (ROOT / 'root/usr/lib/campusnet/daemon.uc').read_text(encoding='utf-8')
+    assert "import * as uloop from 'uloop';" in dm
+    assert 'uloop.init();' in dm and 'uloop.run();' in dm and 'uloop.end();' in dm
     assert 'worker.uc' in dm and 'run_batch_parallel' in dm
     assert 'function mwan_online_sig(mwan)' in dm
     assert 'if (sig != last_mwan_sig)' in dm
-    assert 'traffic_state = sync_traffic(cfg);' in dm
+    assert 'traffic_state = sync_traffic(cur_cfg);' in dm
+
+    # Common native Netlink (rtnl) + tmpfs mwan3track quality reader
+    cm = (ROOT / 'root/usr/lib/campusnet/common.uc').read_text(encoding='utf-8')
+    assert "import * as rtnl from 'rtnl';" in cm
+    assert 'RTM_GETRULE' in cm and 'RTM_GETADDR' in cm
+    assert 'read_mwan3track_info' in cm and 'list_mwan3_status_fast' in cm
+
+    # Dual-stack IPv6 multi-WAN + check_quality support in network.uc
+    net = (ROOT / 'root/usr/lib/campusnet/network.uc').read_text(encoding='utf-8')
+    assert "ctx.set('mwan3', iface, 'check_quality', '1')" in net
+    assert 'ipv6_multiwan' in net and 'balanced6' in net and 'default_rule_v6' in net
 
     wk = (ROOT / 'root/usr/lib/campusnet/worker.uc').read_text(encoding='utf-8')
     assert 'scheduled_at' in wk and 'auto_dhcp_recover' in wk and 'rtt_ms' in wk

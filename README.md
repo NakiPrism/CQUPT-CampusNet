@@ -2,10 +2,10 @@
 
 > 专为 **OpenWrt / ImmortalWrt 25.12** 打造的纯原生校园网多线并发认证、终端额度可视化、自服务管理、加权负载均衡与 CAKE 队列控制套件（适配重庆邮电大学 CQUPT Dr.COM 校园网与京东云百里 AX6000 等设备）。
 
-![Version](https://img.shields.io/badge/version-v2.3.0-blue)
+![Version](https://img.shields.io/badge/version-v3.0.0-blue)
 ![Target](https://img.shields.io/badge/OpenWrt%20%2F%20ImmortalWrt-25.12%20(kernel%206.12)-brightgreen)
 ![Arch](https://img.shields.io/badge/arch-noarch-lightgrey)
-![Stack](https://img.shields.io/badge/stack-ucode%20%2B%20rpcd%20%2B%20LuCI%20JS-orange)
+![Stack](https://img.shields.io/badge/stack-ucode%20%2B%20uloop%20%2B%20rtnl%20%2B%20LuCI%20JS-orange)
 ![License](https://img.shields.io/badge/license-MIT-green)
 
 ---
@@ -18,8 +18,8 @@
 
 **实机表现（百里 AX6000 · ImmortalWrt 25.12）**：
 - 4 线裸跑测速约 **195 Mbps**（97.5% 聚合效率），开启每线 50M CAKE 约 **170 Mbps**；
-- 已实测 **8 线长期稳定并发**，支持平滑扩展至 10–20 条线；
-- 整套后端仅使用 25.12 原生内置 `ucode` + `rpcd` + 原生 LuCI JS，打包体积仅 **~41 KB**，`noarch` 全架构通用。
+- **实测双栈 8 线（8 IPv4 + 8 IPv6）全在线并发**：配合 `dl12345/mwan3`（`mwan3-nft 3.6+`），实现 IPv4（TCP + UDP/QUIC）与 IPv6 双栈原生 `nftables` 负载均衡；
+- **原生事件驱动 + 零 fork Netlink 引擎（v3.0）**：后端采用 25.12 原生内置 `ucode` + `uloop` + `rtnl` + `rpcd` + 原生 LuCI JS，打包体积仅 **~43 KB**，`noarch` 全架构通用。
 
 ---
 
@@ -48,17 +48,15 @@
   - **可选冲突自动踢旧**：内置 **180 秒冷却** 防循环；
   - **严格安全边界**：如遇图形验证码立即中止并提示，不尝试绕过验证码。
 
-### 5. 并行守护、事件自愈与防串线探测
-- **多路并行探测**：`daemon.uc` + `worker.uc` 并发巡检（默认 4 并发），配合 `hotplug.d` 事件触发与错峰随机抖动防雪崩。
-- **自动 DHCP 自愈**：网口物理链路正常但连续 2 轮无 IPv4 时自动触发 `ubus` DHCP `renew`。
+### 5. `uloop` 事件驱动、`rtnl` 零 fork 与防串线探测
+- **原生 `uloop` 守护进程 + `rtnl` Netlink 直读**：`daemon.uc` 基于 `libubox uloop` 信号与定时器驱动，通过 `ucode-mod-rtnl` 直读内核策略规则与双栈地址、通过 `/var/run/mwan3track/` 内存盘直读线路状态与延迟/丢包，大幅减少外部子进程开销。
+- **多路并行探测**：`worker.uc` 并发巡检（默认 4 并发），配合 `hotplug.d` 事件触发与错峰随机抖动防雪崩；链路正常但连续 2 轮无 IPv4 时自动触发 `ubus` DHCP `renew`。
 - **`mwan3 OUTPUT` 防误标**：外网探测自动加载 `/lib/mwan3/libwrap_mwan3_sockopt.so.1.0` 并附带 `FWMARK=0x3f00`，规避 `mwan3` 随机改写本机出站标记导致的探测超时。
-- **无感增删虚拟线**：增删 MACVLAN（默认 `vepa` 模式 + 真随机本地管理 MAC `02:ca:...`）仅执行局部 `mwan3 ifup/ifdown`，不全局重启 `mwan3`，不影响其他在线线路；支持一键导入已有 `mwan3` 线路。
+- **双栈无感增删虚拟线**：增删 MACVLAN（默认 `vepa` 模式 + 真随机本地管理 MAC `02:ca:...`）自动配置 `mwan3` 链路质量检测（`check_quality=1`），并可选自动创建配套 IPv6 多线接口（`<iface>_6`，唯一 DUID-LL + `sourcefilter=1` + `balanced6`）。
 
-### 6. 现代 `nftables` 加权均衡 & 上下行 `CAKE`
-- **双栈 `mwan3` 兼容**：通过 `mwan3 interfaces` + `ip -4 rule` 通用发现活跃线路与 `fwmark`，同时兼容 `mwan3-nft`（`inet mwan3`）与 ImmortalWrt `mwan3 2.12`（`ip mangle` / `iptables-nft`）。
-- **即时同步 + 零抖动下发**：守护进程每 5 秒监听 `mwan3` 在线集合变化并即时同步流控；规则未变时不 `flush` 表，不重置轮询计数。
-- **精确 TCP SYN 分流**：在独立 `table inet campusnet`（`prerouting priority -155`）中匹配 `br-lan` 的 TCP SYN，非破坏性写入 `meta mark` 与 `ct mark`，按权重 `numgen inc mod N vmap` 分流，内置每线命中 `counter`。
-- **上下行 CAKE 调优**：下行经 `ifb`（`cnq0..19`）启用 `ingress ethernet diffserv4 nat dual-dsthost`，上行启用 `ack-filter ethernet diffserv4 nat dual-srchost`；多线并发时父物理口上传带宽自动按活跃线路总上传扩容（上限 `2400mbit`），不再把所有子口总上传卡死在单线 50M。
+### 6. 原生 `mwan3-nft` 双栈均衡 & 低延迟 `CAKE`
+- **推荐 `mwan3_native` 模式（适配 `mwan3-nft 3.6+`）**：由 `table inet mwan3` 单通完成 **IPv4 TCP + UDP/QUIC + IPv6** 全部流量的 `numgen` 加权均衡，消除重复 `prerouting` 打标开销；同时保留 `weighted_rr` 兼容旧版 `mwan3 2.12`。
+- **上下行 `CAKE` 校园网低延迟调优**：下行经 `ifb`（`cnq0..19`）启用 `ingress ethernet diffserv4 nat dual-dsthost rtt 30ms`，上行启用 `ack-filter ethernet diffserv4 nat dual-srchost rtt 30ms`（RTT 可在设置页切换 `30ms/50ms/100ms`）；多线并发时父物理口上传带宽自动按活跃线路总上传扩容（上限 `2400mbit`）。
 
 ---
 
@@ -123,6 +121,7 @@ campusnet-ax6000/
 ```sh
 apk update
 apk add luci-base ucode ucode-mod-fs ucode-mod-uci ucode-mod-ubus \
+    ucode-mod-rtnl ucode-mod-uloop \
     rpcd curl mwan3 firewall4 nftables \
     kmod-macvlan kmod-ifb kmod-sched-core kmod-sched-cake tc-tiny \
     openssl-util
@@ -172,7 +171,7 @@ done
 ```sh
 sh tools/pack-v3-on-router.sh
 # 上传到路由器后安装：
-apk add --allow-untrusted /tmp/luci-app-campusnet-ax6000-2.3.0-r1-v3.apk
+apk add --allow-untrusted /tmp/luci-app-campusnet-ax6000-3.0.0-r1-v3.apk
 /etc/init.d/rpcd restart
 /etc/init.d/campusnet enable && /etc/init.d/campusnet restart
 ```
