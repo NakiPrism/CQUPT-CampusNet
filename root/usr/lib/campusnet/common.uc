@@ -1,0 +1,394 @@
+// campusnet-ax6000 v2.1.0 common helpers (OpenWrt / ImmortalWrt 25.12 ucode)
+import * as fs from 'fs';
+import { cursor } from 'uci';
+import * as ubus from 'ubus';
+
+const VERSION = '2.3.0';
+const RUN_DIR = '/var/run/campusnet';
+const STATE_FILE = '/var/run/campusnet/state.json';
+const LOG_FILE = '/var/run/campusnet/campusnet.log';
+const PID_FILE = '/var/run/campusnet/daemon.pid';
+const EVENTS_FILE = '/var/run/campusnet/events.queue';
+const PRIVATE_DIR = '/etc/campusnet';
+const SECRET_DIR = '/etc/campusnet/secrets';
+const XOR_KEY = 0x29;
+
+const B64_CHARS = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/';
+const HEX_CHARS = '0123456789abcdef';
+
+function to_str(x) {
+	return x == null ? '' : sprintf('%s', x);
+}
+
+function rand_int(max_n) {
+	if (!max_n || max_n <= 1) return 0;
+	let f = fs.open('/dev/urandom', 'r');
+	if (f) {
+		let b = f.read(4);
+		f.close();
+		if (b && length(b) == 4) {
+			let n = ((ord(b, 0) & 0x7f) << 24) | (ord(b, 1) << 16) | (ord(b, 2) << 8) | ord(b, 3);
+			return n % max_n;
+		}
+	}
+	return time() % max_n;
+}
+
+function self_pid() {
+	let s = fs.readfile('/proc/self/stat');
+	if (!s) return 0;
+	return int(split(s, ' ')[0] || 0);
+}
+
+function shell_quote(s) {
+	return "'" + replace(to_str(s), /'/g, "'\\''") + "'";
+}
+
+function ensure_dir(path, mode) {
+	if (!fs.stat(path)) {
+		fs.mkdir(path, mode ?? 0o755);
+	}
+	if (mode != null) fs.chmod(path, mode);
+}
+
+function exec_cmd(cmd, stdin_data) {
+	let tmp_in = null;
+	let full = cmd;
+	if (stdin_data != null) {
+		tmp_in = sprintf('%s/in.%d.%d.%d', RUN_DIR, self_pid(), time(), rand_int(1000000));
+		ensure_dir(RUN_DIR, 0o700);
+		fs.writefile(tmp_in, to_str(stdin_data));
+		fs.chmod(tmp_in, 0o600);
+		full = cmd + ' < ' + shell_quote(tmp_in);
+	}
+	let p = fs.popen(full + ' 2>/dev/null; printf "\\n__RC__%d" "$?"', 'r');
+	let raw = p ? p.read('all') : '';
+	if (p) p.close();
+	if (tmp_in != null) fs.unlink(tmp_in);
+	let m = match(raw, /\n__RC__([0-9]+)$/);
+	let rc = m ? int(m[1]) : 1;
+	let out = m ? substr(raw, 0, length(raw) - length(m[0])) : raw;
+	return { rc, out: trim(out), raw_out: m ? substr(raw, 0, length(raw) - length(m[0])) : raw };
+}
+
+function atomic_write(path, content, mode) {
+	let tmp = sprintf('%s.tmp.%d.%d', path, self_pid(), rand_int(1000000));
+	fs.writefile(tmp, content);
+	if (mode != null) fs.chmod(tmp, mode);
+	fs.rename(tmp, path);
+}
+
+// Per-interface non-blocking lock directory (POSIX atomic mkdir, safe across ucode processes)
+function try_lock(name) {
+	ensure_dir(RUN_DIR, 0o700);
+	let dir = sprintf('%s/lock.%s', RUN_DIR, name);
+	let st = fs.stat(dir);
+	// Clear stale locks older than 45 seconds (e.g. after crash/power loss)
+	if (st && (time() - (st.mtime || 0)) > 45) {
+		fs.rmdir(dir);
+	}
+	if (fs.mkdir(dir, 0o700)) return dir;
+	return null;
+}
+
+function release_lock(lock_dir) {
+	if (lock_dir) fs.rmdir(lock_dir);
+}
+
+function b64_encode(str) {
+	let s = to_str(str);
+	let len = length(s);
+	let out = '';
+	for (let i = 0; i < len; i += 3) {
+		let b0 = ord(s, i);
+		let b1 = (i + 1 < len) ? ord(s, i + 1) : 0;
+		let b2 = (i + 2 < len) ? ord(s, i + 2) : 0;
+		let n = (b0 << 16) | (b1 << 8) | b2;
+		out += substr(B64_CHARS, (n >> 18) & 63, 1);
+		out += substr(B64_CHARS, (n >> 12) & 63, 1);
+		out += (i + 1 < len) ? substr(B64_CHARS, (n >> 6) & 63, 1) : '=';
+		out += (i + 2 < len) ? substr(B64_CHARS, n & 63, 1) : '=';
+	}
+	return out;
+}
+
+function b64_decode(raw) {
+	let s = trim(to_str(raw));
+	let len = length(s);
+	if (len == 0 || len % 4 != 0) return null;
+	let out = '';
+	for (let i = 0; i < len; i += 4) {
+		let c0 = index(B64_CHARS, substr(s, i, 1));
+		let c1 = index(B64_CHARS, substr(s, i + 1, 1));
+		let ch2 = substr(s, i + 2, 1);
+		let ch3 = substr(s, i + 3, 1);
+		let c2 = ch2 == '=' ? 0 : index(B64_CHARS, ch2);
+		let c3 = ch3 == '=' ? 0 : index(B64_CHARS, ch3);
+		if (c0 < 0 || c1 < 0 || (ch2 != '=' && c2 < 0) || (ch3 != '=' && c3 < 0)) return null;
+		let n = (c0 << 18) | (c1 << 12) | (c2 << 6) | c3;
+		out += chr((n >> 16) & 0xff);
+		if (ch2 != '=') out += chr((n >> 8) & 0xff);
+		if (ch3 != '=') out += chr(n & 0xff);
+	}
+	return out;
+}
+
+function xor_hex_encode(str, key) {
+	let k = key ?? XOR_KEY;
+	let s = to_str(str);
+	let len = length(s);
+	let out = '';
+	for (let i = 0; i < len; i++) {
+		let b = ord(s, i) ^ k;
+		out += substr(HEX_CHARS, (b >> 4) & 0xf, 1);
+		out += substr(HEX_CHARS, b & 0xf, 1);
+	}
+	return out;
+}
+
+function xor_hex_decode(hex, key) {
+	let k = key ?? XOR_KEY;
+	let s = lc(trim(to_str(hex)));
+	let len = length(s);
+	if (len % 2 != 0) return null;
+	let out = '';
+	for (let i = 0; i < len; i += 2) {
+		let hi = index(HEX_CHARS, substr(s, i, 1));
+		let lo = index(HEX_CHARS, substr(s, i + 1, 1));
+		if (hi < 0 || lo < 0) return null;
+		out += chr(((hi << 4) | lo) ^ k);
+	}
+	return out;
+}
+
+function urlencode(str) {
+	let s = to_str(str);
+	let len = length(s);
+	let out = '';
+	for (let i = 0; i < len; i++) {
+		let ch = substr(s, i, 1);
+		let b = ord(s, i);
+		if (match(ch, /^[A-Za-z0-9._~-]$/)) {
+			out += ch;
+		} else {
+			out += '%' + uc(substr(HEX_CHARS, (b >> 4) & 0xf, 1) + substr(HEX_CHARS, b & 0xf, 1));
+		}
+	}
+	return out;
+}
+
+function is_valid_ipv4(ip) {
+	if (!ip || type(ip) != 'string') return false;
+	let m = match(ip, /^([0-9]{1,3})\.([0-9]{1,3})\.([0-9]{1,3})\.([0-9]{1,3})$/);
+	if (!m || ip == '0.0.0.0') return false;
+	for (let i = 1; i <= 4; i++) {
+		let o = int(m[i]);
+		if (o < 0 || o > 255) return false;
+	}
+	return true;
+}
+
+function is_safe_iface(name) {
+	return type(name) == 'string' && length(name) >= 1 && length(name) <= 32 && !!match(name, /^[A-Za-z0-9_]+$/);
+}
+
+function is_safe_dev(dev) {
+	return type(dev) == 'string' && length(dev) >= 1 && length(dev) <= 32 && !!match(dev, /^[A-Za-z0-9_.-]+$/);
+}
+
+function is_valid_mac(mac) {
+	if (type(mac) != 'string') return false;
+	return !!match(mac, /^[0-9A-Fa-f]{2}([:-]?[0-9A-Fa-f]{2}){5}$/);
+}
+
+function normalize_mac_colon(mac) {
+	if (!is_valid_mac(mac)) return '';
+	let raw = lc(replace(replace(mac, /:/g, ''), /-/g, ''));
+	return sprintf('%s:%s:%s:%s:%s:%s',
+		substr(raw, 0, 2), substr(raw, 2, 2), substr(raw, 4, 2),
+		substr(raw, 6, 2), substr(raw, 8, 2), substr(raw, 10, 2));
+}
+
+function normalize_mac_raw(mac) {
+	if (!is_valid_mac(mac)) return '000000000000';
+	return lc(replace(replace(mac, /:/g, ''), /-/g, ''));
+}
+
+function full_account(account, isp) {
+	let acc = trim(to_str(account ?? ''));
+	if (!acc) return '';
+	if (index(acc, '@') >= 0) return acc;
+	let s = trim(to_str(isp ?? 'none'));
+	if (!s || s == 'none') return acc;
+	return acc + '@' + s;
+}
+
+function parse_json_safe(str) {
+	try {
+		return json(str);
+	} catch (e) {
+		return null;
+	}
+}
+
+// Enforce school policy: each (account@isp) may occupy at most 1 desktop + 1 mobile slot.
+function find_slot_conflict(lines, target_iface, account, isp, terminal) {
+	let id = lc(full_account(account, isp));
+	if (!id) return null;
+	let term = terminal == 'mobile' ? 'mobile' : 'desktop';
+	for (let l in lines) {
+		if (l.iface == target_iface) continue;
+		let other_id = lc(full_account(l.account, l.isp));
+		if (other_id && other_id == id && l.terminal == term) {
+			return l;
+		}
+	}
+	return null;
+}
+
+function load_config() {
+	let ctx = cursor();
+	let g = ctx.get_all('campusnet', 'main') || {};
+	let globals = {
+		enabled: g.enabled != '0',
+		portal: g.portal || '192.168.200.2',
+		portal_port: int(g.portal_port || 803),
+		logout_port: int(g.logout_port || 801),
+		self_service_url: g.self_service_url || 'https://202.202.32.120:8443/Self',
+		auto_kick_conflict: g.auto_kick_conflict == '1',
+		auth_protocol: g.auth_protocol || 'portal_xor',
+		program_index: g.program_index || '',
+		page_index: g.page_index || '',
+		base_iface: g.base_iface || 'wan',
+		base_device: g.base_device || '',
+		max_lines: int(g.max_lines || 20),
+		vwan_prefix: g.vwan_prefix || 'vwan',
+		macvlan_prefix: g.macvlan_prefix || 'veth',
+		macvlan_mode: index([ 'vepa', 'private', 'bridge' ], g.macvlan_mode) >= 0 ? g.macvlan_mode : 'vepa',
+		mwan3_policy: g.mwan3_policy || 'balanced',
+		mwan3_track_method: g.mwan3_track_method || 'httping',
+		mwan3_track_ip: type(g.mwan3_track_ip) == 'array' ? g.mwan3_track_ip : (g.mwan3_track_ip ? [ g.mwan3_track_ip ] : [ 'connect.rom.miui.com', 'www.baidu.com' ]),
+		probe_url: g.probe_url || 'http://connect.rom.miui.com/generate_204',
+		traffic_enabled: g.traffic_enabled == '1',
+		balance_mode: g.balance_mode || 'weighted_rr',
+		cake_enabled: g.cake_enabled != '0',
+		cake_diffserv: index([ 'diffserv4', 'besteffort', 'diffserv3' ], g.cake_diffserv) >= 0 ? g.cake_diffserv : 'diffserv4',
+		default_down_mbit: int(g.default_down_mbit || 50),
+		default_up_mbit: int(g.default_up_mbit || 50),
+		check_interval: int(g.check_interval || 60),
+		max_parallel: int(g.max_parallel || 4),
+		auto_dhcp_recover: g.auto_dhcp_recover != '0',
+		jitter_max: int(g.jitter_max || 12),
+		fail_threshold: int(g.fail_threshold || 2),
+		max_backoff: int(g.max_backoff || 300),
+		request_timeout: int(g.request_timeout || 8),
+		require_https: g.require_https != '0',
+	};
+
+	let lines = [];
+	ctx.foreach('campusnet', 'line', (s) => {
+		let iface = s.iface || s['.name'];
+		if (!is_safe_iface(iface)) return;
+		push(lines, {
+			name: s['.name'],
+			iface,
+			enabled: s.enabled == '1',
+			device: s.device || '',
+			owner: s.owner || '',
+			account: s.account || '',
+			isp: s.isp || 'cmcc',
+			terminal: s.terminal == 'mobile' ? 'mobile' : 'desktop',
+			protocol: s.protocol || '',
+			weight: int(s.weight || 1),
+			down_mbit: s.down_mbit ? int(s.down_mbit) : globals.default_down_mbit,
+			up_mbit: s.up_mbit ? int(s.up_mbit) : globals.default_up_mbit,
+			auto_reauth: s.auto_reauth != '0',
+		});
+	});
+	return { globals, lines };
+}
+
+function ubus_iface_info(iface) {
+	let conn = ubus.connect();
+	if (!conn) return null;
+	let res = conn.call('network.interface.' + iface, 'status');
+	conn.disconnect();
+	return res;
+}
+
+function read_net_bytes(dev) {
+	if (!dev || !is_safe_dev(dev)) return { rx: 0, tx: 0 };
+	let rx = int(trim(fs.readfile('/sys/class/net/' + dev + '/statistics/rx_bytes') || '0'));
+	let tx = int(trim(fs.readfile('/sys/class/net/' + dev + '/statistics/tx_bytes') || '0'));
+	return { rx, tx };
+}
+
+function resolve_iface_runtime(iface, fallback_dev) {
+	let info = ubus_iface_info(iface);
+	let dev = (info && (info.l3_device || info.device)) || fallback_dev || '';
+	let ip = '';
+	if (info && type(info['ipv4-address']) == 'array' && length(info['ipv4-address']) > 0) {
+		ip = info['ipv4-address'][0].address || '';
+	}
+	if (!ip && dev && is_safe_dev(dev)) {
+		let r = exec_cmd('ip -4 -o addr show dev ' + shell_quote(dev));
+		let m = match(r.out, /inet[ \t]+([0-9.]+)\//);
+		if (m) ip = m[1];
+	}
+	let mac = '';
+	if (dev && is_safe_dev(dev)) {
+		let mf = fs.readfile('/sys/class/net/' + dev + '/address');
+		if (mf) mac = trim(mf);
+	}
+	let carrier = false;
+	if (dev && is_safe_dev(dev)) {
+		let cf = fs.readfile('/sys/class/net/' + dev + '/carrier');
+		carrier = trim(cf || '') == '1';
+	}
+	let stats = read_net_bytes(dev);
+	let up = !!(info && info.up);
+	return { iface, dev, ip, mac, carrier, up, uptime: info?.uptime || 0, rx_bytes: stats.rx, tx_bytes: stats.tx };
+}
+
+function discover_base_device(globals) {
+	if (globals.base_device && is_safe_dev(globals.base_device)) return globals.base_device;
+	let info = ubus_iface_info(globals.base_iface);
+	if (info && (info.l3_device || info.device)) return info.l3_device || info.device;
+	let ctx = cursor();
+	return ctx.get('network', globals.base_iface, 'device') || ctx.get('network', globals.base_iface, 'ifname') || 'eth1';
+}
+
+function log_msg(level, msg) {
+	ensure_dir(RUN_DIR, 0o700);
+	let d = localtime();
+	let ts = sprintf('%04d-%02d-%02d %02d:%02d:%02d', d.year, d.mon, d.mday, d.hour, d.min, d.sec);
+	let line = sprintf('[%s] [%s] %s\n', ts, uc(level), to_str(msg));
+	let cur = fs.readfile(LOG_FILE) || '';
+	let rows = split(cur, '\n');
+	if (length(rows) > 450) {
+		rows = slice(rows, length(rows) - 350);
+		cur = join('\n', rows);
+	}
+	fs.writefile(LOG_FILE, cur + line);
+	fs.chmod(LOG_FILE, 0o600);
+}
+
+function read_logs(max_lines) {
+	let raw = fs.readfile(LOG_FILE) || '';
+	let rows = filter(split(raw, '\n'), (l) => length(l) > 0);
+	let n = max_lines || 120;
+	if (length(rows) > n) rows = slice(rows, length(rows) - n);
+	return rows;
+}
+
+export {
+	VERSION, RUN_DIR, STATE_FILE, LOG_FILE, PID_FILE, EVENTS_FILE,
+	PRIVATE_DIR, SECRET_DIR, XOR_KEY,
+	to_str, rand_int, self_pid, shell_quote, ensure_dir, exec_cmd,
+	atomic_write, try_lock, release_lock, b64_encode, b64_decode,
+	xor_hex_encode, xor_hex_decode, urlencode, is_valid_ipv4,
+	is_safe_iface, is_safe_dev, is_valid_mac, normalize_mac_colon,
+	normalize_mac_raw, full_account, parse_json_safe, find_slot_conflict,
+	load_config, ubus_iface_info, read_net_bytes, resolve_iface_runtime,
+	discover_base_device, log_msg, read_logs
+};

@@ -1,0 +1,242 @@
+"""Offline verification suite for campusnet-ax6000 v2.3.0."""
+import base64, hashlib, io, json, re, tarfile, zlib
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+EXPECTED_VERSION = '2.3.0'
+EXPECTED_PKGVER = '2.3.0-r1'
+
+
+def xor_hex(s, key=0x29):
+    return ''.join(f'{b ^ key:02x}' for b in s.encode('utf-8'))
+
+
+def test_version_consistency():
+    common = (ROOT / 'root/usr/lib/campusnet/common.uc').read_text(encoding='utf-8')
+    build_txt = (ROOT / 'build.py').read_text(encoding='utf-8')
+    pack_v3 = (ROOT / 'tools/pack-v3-on-router.sh').read_text(encoding='utf-8')
+    assert f"const VERSION = '{EXPECTED_VERSION}';" in common
+    assert f"PKG_VERSION = '{EXPECTED_PKGVER}'" in build_txt
+    assert f'VER={EXPECTED_PKGVER}' in pack_v3
+    assert f'luci-app-campusnet-ax6000-{EXPECTED_PKGVER}-v3.apk' in pack_v3
+
+
+def test_xor_encoding_matches_capture():
+    assert xor_hex('dr1003') == '4d5b1819191a'
+    assert xor_hex('1') == '18'
+    assert xor_hex('0') == '19'
+    assert xor_hex('2') == '1b'
+    assert xor_hex('4.5.2') == '1d071c071b'
+    assert xor_hex('zh-cn') == '5341044a47'
+    assert xor_hex('portal_login') == '59465b5d48457645464e4047'
+    sample = base64.b64encode(b',0,2024000000@cmcc').decode('ascii')
+    dec = bytes(b ^ 0x29 for b in bytes.fromhex(xor_hex(sample))).decode('ascii')
+    assert base64.b64decode(dec).decode('ascii') == ',0,2024000000@cmcc'
+
+
+def test_no_legacy_dependencies():
+    build_txt = (ROOT / 'build.py').read_text(encoding='utf-8')
+    depends_block = build_txt.split('DEPENDS = [')[1].split(']')[0]
+    for forbidden in ('iptables', 'jsdom', 'esbuild', 'luci-compat', 'python3', 'node', 'sqm-scripts'):
+        assert forbidden not in depends_block
+
+
+def test_ucode_imports_and_no_js_apis():
+    rpcd = (ROOT / 'root/usr/libexec/rpcd/luci.campusnet').read_text(encoding='utf-8')
+    assert re.search(r"import\s*\{[^}]*\bget_secret\b[^}]*\bcopy_secret\b[^}]*\}\s*from\s*'/usr/lib/campusnet/vault\.uc'", rpcd)
+    assert re.search(r"import\s*\{[^}]*\bquery_online_sessions\b[^}]*\bkick_conflicting_sessions\b[^}]*\}\s*from\s*'/usr/lib/campusnet/selfservice\.uc'", rpcd)
+    assert 'find_slot_conflict' in rpcd
+    assert 'import_existing' in rpcd
+    assert 'pair_slot' in rpcd and 'pause_line' in rpcd and 'diag_bundle' in rpcd
+    assert 'self_online' in rpcd and 'kick_session' in rpcd and 'kick_and_login' in rpcd
+
+    uc_files = list((ROOT / 'root/usr/lib/campusnet').glob('*.uc')) + [ROOT / 'root/usr/libexec/rpcd/luci.campusnet']
+    assert len(uc_files) >= 9
+    for p in uc_files:
+        txt = p.read_text(encoding='utf-8')
+        for bad in (r'\bstring\(', r'\bnew RegExp', r'\bMath\.', r'\bgetpid\(', r'\\s', r'\bthrow\s', r'\}\s*finally\s*\{', r'^export\s+function\b'):
+            assert not re.search(bad, txt, re.M), f'{p.name} matched forbidden pattern {bad}'
+
+    for lib in ('common.uc', 'vault.uc', 'portal.uc', 'selfservice.uc', 'network.uc', 'traffic.uc'):
+        txt = (ROOT / 'root/usr/lib/campusnet' / lib).read_text(encoding='utf-8')
+        assert re.search(r'\bexport\s*\{[^}]+\};', txt), f'{lib} missing trailing export block'
+
+
+def test_selfservice_safety_and_contract():
+    ss = (ROOT / 'root/usr/lib/campusnet/selfservice.uc').read_text(encoding='utf-8')
+    # Credentials must pass strictly via curl `-K -` stdin, never argv
+    assert "exec_cmd('curl -4 -K -'" in ss
+    assert '/login/verify' in ss
+    assert '/dashboard/getOnlineList' in ss
+    assert '/dashboard/tooffline' in ss
+    assert '/login/logout' in ss
+    assert 'fs.unlink(cookie_file)' in ss
+    # CAPTCHA must immediately abort without bypass attempts
+    assert '验证码错误|请输入验证码' in ss
+    assert '自服务要求图形验证码，已停止自动操作' in ss
+    # Terminal & own-IP isolation when kicking conflicting sessions
+    assert 'if (own_ip && s.ip == own_ip) continue;' in ss
+    assert 'if (target_terminal && s.terminal && s.terminal != target_terminal) continue;' in ss
+    assert 'normalize_terminal' in ss
+    assert 'export { query_online_sessions, kick_conflicting_sessions };' in ss
+
+    # Worker auto-kick must enforce 180s cooldown to prevent kick loops
+    wk = (ROOT / 'root/usr/lib/campusnet/worker.uc').read_text(encoding='utf-8')
+    assert "from '/usr/lib/campusnet/selfservice.uc'" in wk
+    assert 'auto_kick_conflict' in wk
+    assert '(now - (st.last_kick || 0)) >= 180' in wk
+
+
+def test_portal_and_mwan3_bypass_semantics():
+    pt = (ROOT / 'root/usr/lib/campusnet/portal.uc').read_text(encoding='utf-8')
+    # Probe uses mwan3 sockopt preload with FWMARK=0x3f00 to avoid OUTPUT mark corruption
+    assert "const MWAN3_WRAP_SO = '/lib/mwan3/libwrap_mwan3_sockopt.so.1.0';" in pt
+    assert 'FWMARK=0x3f00' in pt
+    assert 'LD_PRELOAD=%s curl -4 -K -' in pt
+    assert 'function probe_internet(globals, dev, ip)' in pt
+    assert 'mwan3_bypass: true' in pt
+    # ACSetting POST registers desktop (#PC) with ,0,/R6=0 and mobile with ,1,/R6=1
+    assert '/eportal/?c=ACSetting&a=Login&url=drappall' in pt
+    assert "let r6 = line.terminal == 'mobile' ? '1' : '0';" in pt
+    assert "'&0MKKey=123456&R6=' + r6" in pt
+    # Pre-login anti-cross-interface guard
+    assert "code: 'wrong_path'" in pt
+
+    # Default UCI config uses acsetting_post
+    uci_cfg = (ROOT / 'root/etc/config/campusnet').read_text(encoding='utf-8')
+    assert "option auth_protocol 'acsetting_post'" in uci_cfg
+    assert "option self_service_url 'https://202.202.32.120:8443/Self'" in uci_cfg
+
+    # Worker passes rt.ip to probe_internet for FWMARK wrapper
+    wk = (ROOT / 'root/usr/lib/campusnet/worker.uc').read_text(encoding='utf-8')
+    assert 'probe_internet(globals, rt.dev, rt.ip)' in wk
+
+    # Network manager pins portal & self-service bypass rules ahead of default_rule
+    net = (ROOT / 'root/usr/lib/campusnet/network.uc').read_text(encoding='utf-8')
+    assert '/etc/init.d/mwan3 restart' not in net
+    assert 'mwan3 ifup' in net and 'mwan3 ifdown' in net
+    assert "ctx.set('mwan3', 'campus_portal', 'dest_ip', '192.168.200.0/24')" in net
+    assert "ctx.set('mwan3', 'campus_self', 'dest_ip', '202.202.32.0/24')" in net
+    assert "ctx.reorder('mwan3', 'campus_portal', 1)" in net
+    assert "ctx.reorder('mwan3', 'campus_self', 2)" in net
+
+
+def test_non_disruptive_and_nft_semantics():
+    tr = (ROOT / 'root/usr/lib/campusnet/traffic.uc').read_text(encoding='utf-8')
+    # Universal member discovery for both mwan3-nft (inet mwan3) and mwan3 2.12 (ip mangle)
+    assert 'function discover_online_members(cfg)' in tr
+    assert "exec_cmd('mwan3 interfaces')" in tr
+    assert "exec_cmd('ip -4 rule')" in tr
+    assert "table: 'mangle'" in tr and "table: 'mwan3'" in tr
+    # Exact SYN match, priority -155, non-destructive mark, per-chain counter, zero-churn sync
+    assert 'priority -155;' in tr
+    assert 'tcp flags & (fin|syn|rst|ack) == syn' in tr
+    assert 'counter meta mark set meta mark |' in tr
+    assert 'ct mark set ct mark |' in tr
+    assert 'numgen inc mod' in tr
+    assert 'NFT_SIG_FILE' in tr
+    # CAKE download IFB + upload egress + parent NIC multi-line upload scaling (cap 2400mbit)
+    assert 'ingress ethernet' in tr and 'ack-filter ethernet' in tr
+    assert 'tc qdisc del dev' in tr
+    assert 'if (total_up > 2400) total_up = 2400;' in tr
+    assert 'rt.dev == base_dev && length(members) > 1 && total_up > up' in tr
+
+    # Daemon parallel execution + instant traffic sync on mwan3 online set changes
+    dm = (ROOT / 'root/usr/lib/campusnet/daemon.uc').read_text(encoding='utf-8')
+    assert 'worker.uc' in dm and 'run_batch_parallel' in dm
+    assert 'function mwan_online_sig(mwan)' in dm
+    assert 'if (sig != last_mwan_sig)' in dm
+    assert 'traffic_state = sync_traffic(cfg);' in dm
+
+    wk = (ROOT / 'root/usr/lib/campusnet/worker.uc').read_text(encoding='utf-8')
+    assert 'scheduled_at' in wk and 'auto_dhcp_recover' in wk and 'rtt_ms' in wk
+
+
+def test_json_configs_valid():
+    menu = json.loads((ROOT / 'root/usr/share/luci/menu.d/luci-app-campusnet.json').read_text(encoding='utf-8'))
+    acl = json.loads((ROOT / 'root/usr/share/rpcd/acl.d/luci-app-campusnet.json').read_text(encoding='utf-8'))
+    assert isinstance(menu, dict) and len(menu) > 0
+    assert isinstance(acl, dict) and 'luci-app-campusnet' in acl
+
+    # Ensure ACL ubus method list stays in exact sync with rpcd backend
+    entry = acl['luci-app-campusnet']
+    acl_methods = set(entry['read']['ubus']['luci.campusnet']) | set(entry['write']['ubus']['luci.campusnet'])
+    rpcd = (ROOT / 'root/usr/libexec/rpcd/luci.campusnet').read_text(encoding='utf-8')
+    methods_block = rpcd.split('const methods = {')[1].split('\n};')[0]
+    rpcd_methods = set(re.findall(r'^\t([a-z_]+)\s*:', methods_block, re.M))
+    assert acl_methods == rpcd_methods, f'ACL/RPCD mismatch: diff={acl_methods ^ rpcd_methods}'
+
+
+def test_no_plaintext_password_reveal():
+    for p in (ROOT / 'root').rglob('*'):
+        if p.is_file():
+            txt = p.read_text(encoding='utf-8')
+            assert 'action=="reveal"' not in txt
+            assert 'return {"ok":True,"password"' not in txt
+            assert 'ld-musl-x86_64' not in txt
+
+
+def test_apk_package_structure():
+    apk = ROOT / f'luci-app-campusnet-ax6000-{EXPECTED_PKGVER}.apk'
+    assert apk.exists(), f'APK not built: {apk.name}'
+    blob = apk.read_bytes()
+    d1 = zlib.decompressobj(16 + zlib.MAX_WBITS)
+    ctrl_raw = d1.decompress(blob)
+    assert d1.eof and d1.unused_data
+    d2 = zlib.decompressobj(16 + zlib.MAX_WBITS)
+    data_raw = d2.decompress(d1.unused_data)
+    assert d2.eof and not d2.unused_data
+    actual_hash = hashlib.sha256(d1.unused_data).hexdigest()
+    with tarfile.open(fileobj=io.BytesIO(ctrl_raw), mode='r:') as ct:
+        meta = ct.extractfile('.PKGINFO').read().decode('utf-8')
+        assert f'datahash = {actual_hash}' in meta
+        assert 'arch = noarch' in meta
+        assert f'pkgver = {EXPECTED_PKGVER}' in meta
+    with tarfile.open(fileobj=io.BytesIO(data_raw), mode='r:') as dt:
+        names = set(dt.getnames())
+        for must_have in (
+            'etc/config/campusnet',
+            'etc/init.d/campusnet',
+            'etc/hotplug.d/iface/95-campusnet',
+            'lib/apk/packages/luci-app-campusnet-ax6000.conffiles',
+            'lib/apk/packages/luci-app-campusnet-ax6000.conffiles_static',
+            'usr/lib/campusnet/common.uc',
+            'usr/lib/campusnet/vault.uc',
+            'usr/lib/campusnet/daemon.uc',
+            'usr/lib/campusnet/worker.uc',
+            'usr/lib/campusnet/portal.uc',
+            'usr/lib/campusnet/selfservice.uc',
+            'usr/lib/campusnet/traffic.uc',
+            'usr/lib/campusnet/network.uc',
+            'usr/libexec/rpcd/luci.campusnet',
+            'www/luci-static/resources/view/campusnet/overview.js',
+            'www/luci-static/resources/view/campusnet/lines.js',
+            'www/luci-static/resources/view/campusnet/settings.js',
+        ):
+            assert must_have in names, must_have
+        for exec_path in (
+            'etc/init.d/campusnet',
+            'etc/hotplug.d/iface/95-campusnet',
+            'usr/lib/campusnet/daemon.uc',
+            'usr/lib/campusnet/worker.uc',
+            'usr/libexec/rpcd/luci.campusnet',
+        ):
+            assert dt.getmember(exec_path).mode == 0o755, exec_path
+        assert dt.getmember('etc/config/campusnet').mode == 0o600
+
+
+if __name__ == '__main__':
+    for fn in (
+        test_version_consistency,
+        test_xor_encoding_matches_capture,
+        test_no_legacy_dependencies,
+        test_ucode_imports_and_no_js_apis,
+        test_selfservice_safety_and_contract,
+        test_portal_and_mwan3_bypass_semantics,
+        test_non_disruptive_and_nft_semantics,
+        test_json_configs_valid,
+        test_no_plaintext_password_reveal,
+        test_apk_package_structure,
+    ):
+        fn()
+        print('PASS', fn.__name__)

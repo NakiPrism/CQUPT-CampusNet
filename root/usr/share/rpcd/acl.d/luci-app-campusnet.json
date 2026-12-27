@@ -1,0 +1,23 @@
+{
+	"luci-app-campusnet": {
+		"description": "Grant access to CampusNet AX6000 multi-WAN manager",
+		"read": {
+			"ubus": {
+				"luci.campusnet": [ "status", "lines", "diagnose", "diag_bundle", "logs", "self_online" ],
+				"network.interface": [ "dump" ]
+			},
+			"uci": [ "campusnet" ]
+		},
+		"write": {
+			"ubus": {
+				"luci.campusnet": [
+					"save_global", "save_line", "line_add", "line_delete", "pair_slot",
+					"import_existing", "login", "logout", "kick_and_login", "kick_session",
+					"pause_line", "resume_line", "renew_dhcp", "login_all", "traffic_sync",
+					"select_portal", "clear_portal"
+				]
+			},
+			"uci": [ "campusnet" ]
+		}
+	}
+}

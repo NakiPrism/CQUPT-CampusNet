@@ -1,0 +1,255 @@
+#!/usr/bin/ucode
+// Event-driven, parallel CampusNet AX6000 daemon v2.2.0 (ucode native).
+// - Runs up to `max_parallel` (default 4) line workers concurrently via worker.uc
+// - Non-blocking staggered scheduling + automatic DHCP self-healing
+// - Tracks live online UID, portal-reported terminal type, RTT (ms), and RX/TX Mbps
+import * as fs from 'fs';
+import {
+	VERSION, RUN_DIR, STATE_FILE, PID_FILE, EVENTS_FILE, to_str, self_pid,
+	ensure_dir, atomic_write, load_config, parse_json_safe, resolve_iface_runtime,
+	shell_quote, log_msg
+} from './common.uc';
+import { sync_traffic, reset_all, check_flow_offloading } from './traffic.uc';
+import { list_mwan3_status } from './network.uc';
+
+const WORKER_BIN = '/usr/lib/campusnet/worker.uc';
+const WORKER_DIR = RUN_DIR + '/workers';
+
+let running = true;
+let dirty_events = false;
+let reload_cfg = false;
+
+let line_states = {};
+let rate_samples = {};
+let last_mwan_sig = '';
+let traffic_state = { phase: 'init', active_lines: 0, offload: check_flow_offloading() };
+
+function mwan_online_sig(mwan) {
+	let on = [];
+	for (let k in keys(mwan)) {
+		if (mwan[k] == 'online') push(on, k);
+	}
+	return join(',', sort(on));
+}
+
+function get_state(iface) {
+	if (!line_states[iface]) {
+		line_states[iface] = {
+			status: 'unknown',
+			msg: '等待检测',
+			online_uid: '',
+			online_terminal: '',
+			mismatch: false,
+			rtt_ms: 0,
+			ip: '',
+			dev: '',
+			misses: 0,
+			dhcp_misses: 0,
+			attempts: 0,
+			scheduled_at: 0,
+			next_retry: 0,
+			halted: false,
+			last_check: 0,
+			last_ok: 0,
+			rx_mbps: 0,
+			tx_mbps: 0,
+			rx_bytes: 0,
+			tx_bytes: 0,
+			mwan3: 'unknown',
+		};
+	}
+	return line_states[iface];
+}
+
+function update_rates(iface, rx, tx, st) {
+	let now = time();
+	let prev = rate_samples[iface];
+	st.rx_bytes = rx || 0;
+	st.tx_bytes = tx || 0;
+	if (prev && now > prev.ts && st.rx_bytes >= prev.rx && st.tx_bytes >= prev.tx) {
+		let dt = now - prev.ts;
+		st.rx_mbps = ((st.rx_bytes - prev.rx) * 8.0) / (dt * 1000000.0);
+		st.tx_mbps = ((st.tx_bytes - prev.tx) * 8.0) / (dt * 1000000.0);
+	}
+	rate_samples[iface] = { ts: now, rx: st.rx_bytes, tx: st.tx_bytes };
+}
+
+function save_snapshot() {
+	ensure_dir(RUN_DIR, 0o700);
+	atomic_write(STATE_FILE, sprintf('%J\n', {
+		version: VERSION,
+		ts: time(),
+		lines: line_states,
+		traffic: traffic_state,
+	}), 0o600);
+}
+
+function drain_events() {
+	let raw = fs.readfile(EVENTS_FILE);
+	fs.unlink(EVENTS_FILE);
+	if (!raw) return [];
+	let set = {};
+	for (let row in split(raw, '\n')) {
+		let cols = split(trim(row), /[ \t]+/);
+		if (length(cols) >= 3) set[cols[2]] = cols[1];
+	}
+	return keys(set);
+}
+
+// Run a batch of lines concurrently (up to `max_parallel` workers at once)
+function run_batch_parallel(cfg, batch) {
+	ensure_dir(WORKER_DIR, 0o700);
+	let handles = [];
+	for (let line in batch) {
+		let iface = line.iface;
+		let st = get_state(iface);
+		let in_f = WORKER_DIR + '/' + iface + '.in';
+		let out_f = WORKER_DIR + '/' + iface + '.out';
+		fs.unlink(out_f);
+		fs.writefile(in_f, sprintf('%J\n', st));
+		fs.chmod(in_f, 0o600);
+		let cmd = sprintf('/usr/bin/ucode %s %s %s %s 2>/dev/null',
+			shell_quote(WORKER_BIN), shell_quote(iface), shell_quote(in_f), shell_quote(out_f));
+		let p = fs.popen(cmd, 'r');
+		push(handles, { iface, pipe: p, in_f, out_f });
+	}
+	for (let h in handles) {
+		if (h.pipe) {
+			h.pipe.read('all');
+			h.pipe.close();
+		}
+		let updated = parse_json_safe(fs.readfile(h.out_f) || '');
+		fs.unlink(h.in_f);
+		fs.unlink(h.out_f);
+		if (updated) {
+			let st = get_state(h.iface);
+			for (let k in keys(updated)) st[k] = updated[k];
+			update_rates(h.iface, st.rx_bytes, st.tx_bytes, st);
+		}
+	}
+}
+
+function run_cycle(cfg, target_ifaces) {
+	let mwan = list_mwan3_status();
+	let queue = [];
+	for (let line in cfg.lines) {
+		let st = get_state(line.iface);
+		st.mwan3 = mwan[line.iface] || 'unknown';
+		if (target_ifaces && index(target_ifaces, line.iface) < 0) continue;
+		if (!cfg.globals.enabled) continue;
+		push(queue, line);
+	}
+
+	let cap = cfg.globals.max_parallel || 4;
+	if (cap < 1) cap = 1;
+	if (cap > 8) cap = 8;
+
+	for (let i = 0; i < length(queue); i += cap) {
+		if (!running) break;
+		run_batch_parallel(cfg, slice(queue, i, i + cap));
+		save_snapshot();
+	}
+
+	try {
+		traffic_state = sync_traffic(cfg);
+		last_mwan_sig = mwan_online_sig(mwan);
+	} catch (e) {
+		traffic_state = { phase: 'error', error: to_str(e), offload: check_flow_offloading() };
+		log_msg('error', '流控同步异常: ' + to_str(e));
+	}
+	save_snapshot();
+}
+
+function run_scheduled(cfg) {
+	let now = time();
+	let due = [];
+	for (let line in cfg.lines) {
+		let st = line_states[line.iface];
+		if (st && st.scheduled_at > 0 && st.scheduled_at <= now) {
+			push(due, line.iface);
+		}
+	}
+	if (length(due) > 0) run_cycle(cfg, due);
+}
+
+function sample_rates_only(cfg) {
+	let changed = false;
+	let mwan = list_mwan3_status();
+	let sig = mwan_online_sig(mwan);
+	for (let line in cfg.lines) {
+		let st = get_state(line.iface);
+		let next_mw = mwan[line.iface] || 'unknown';
+		if (st.mwan3 != next_mw) {
+			st.mwan3 = next_mw;
+			changed = true;
+		}
+		let rt = resolve_iface_runtime(line.iface, line.device);
+		if (rt.dev) {
+			update_rates(line.iface, rt.rx_bytes, rt.tx_bytes, st);
+			changed = true;
+		}
+	}
+	if (sig != last_mwan_sig) {
+		last_mwan_sig = sig;
+		try {
+			traffic_state = sync_traffic(cfg);
+			log_msg('info', sprintf('检测到 mwan3 在线线路变化 (%s)，已即时同步流控', sig || 'none'));
+		} catch (e) {
+			traffic_state = { phase: 'error', error: to_str(e), offload: check_flow_offloading() };
+			log_msg('error', '即时流控同步异常: ' + to_str(e));
+		}
+		changed = true;
+	}
+	if (changed) save_snapshot();
+}
+
+signal('SIGTERM', () => { running = false; });
+signal('SIGINT', () => { running = false; });
+signal('SIGHUP', () => { reload_cfg = true; dirty_events = true; });
+signal('SIGUSR1', () => { dirty_events = true; });
+
+ensure_dir(RUN_DIR, 0o700);
+ensure_dir(WORKER_DIR, 0o700);
+fs.writefile(PID_FILE, sprintf('%d\n', self_pid()));
+log_msg('info', 'campusnet-ax6000 v' + VERSION + ' 并行守护进程已启动');
+
+let cfg = load_config();
+let last_full = 0;
+let last_rate = 0;
+
+while (running) {
+	let now = time();
+	if (reload_cfg) {
+		reload_cfg = false;
+		cfg = load_config();
+		for (let k in keys(line_states)) {
+			line_states[k].halted = false;
+			line_states[k].next_retry = 0;
+			line_states[k].scheduled_at = 0;
+		}
+		log_msg('info', '已重载配置');
+	}
+
+	if (dirty_events) {
+		dirty_events = false;
+		let changed = drain_events();
+		run_cycle(cfg, length(changed) > 0 ? changed : null);
+		last_full = time();
+		last_rate = last_full;
+	} else if (now - last_full >= (cfg.globals.check_interval || 60)) {
+		run_cycle(cfg, null);
+		last_full = time();
+		last_rate = last_full;
+	} else {
+		run_scheduled(cfg);
+		if (now - last_rate >= 5) {
+			sample_rates_only(cfg);
+			last_rate = time();
+		}
+	}
+	sleep(1000);
+}
+
+try { reset_all(cfg.globals); } catch (e) {}
+fs.unlink(PID_FILE);
+log_msg('info', 'campusnet-ax6000 守护进程已安全停止');

@@ -1,0 +1,231 @@
+# CampusNet AX6000
+
+> 专为 **OpenWrt / ImmortalWrt 25.12** 打造的纯原生校园网多线并发认证、终端额度可视化、自服务管理、加权负载均衡与 CAKE 队列控制套件（适配重庆邮电大学 CQUPT Dr.COM 校园网与京东云百里 AX6000 等设备）。
+
+![Version](https://img.shields.io/badge/version-v2.3.0-blue)
+![Target](https://img.shields.io/badge/OpenWrt%20%2F%20ImmortalWrt-25.12%20(kernel%206.12)-brightgreen)
+![Arch](https://img.shields.io/badge/arch-noarch-lightgrey)
+![Stack](https://img.shields.io/badge/stack-ucode%20%2B%20rpcd%20%2B%20LuCI%20JS-orange)
+![License](https://img.shields.io/badge/license-MIT-green)
+
+---
+
+## 背景与适用场景
+
+在重庆邮电大学（CQUPT）宿舍校园网环境下：
+- 每个校园网账号同时最多在线 **1 台电脑 + 1 台手机**，单线上下行限速约 **50 Mbps**；
+- 希望在单物理 WAN 口路由器（如 **京东云百里 AX6000 / MT7986A**）上通过 MACVLAN 聚合多条线路（4–20 线），清晰管理室友账号归属与终端名额，并避免旧版多拨方案（`node` / `python3` / `luci-compat` / `iptables`）带来的高内存占用与兼容问题。
+
+**实机表现（百里 AX6000 · ImmortalWrt 25.12）**：
+- 4 线裸跑测速约 **195 Mbps**（97.5% 聚合效率），开启每线 50M CAKE 约 **170 Mbps**；
+- 已实测 **8 线长期稳定并发**，支持平滑扩展至 10–20 条线；
+- 整套后端仅使用 25.12 原生内置 `ucode` + `rpcd` + 原生 LuCI JS，打包体积仅 **~41 KB**，`noarch` 全架构通用。
+
+---
+
+## 核心特性
+
+### 1. 纯原生轻量架构 & 闪存友好
+- **零重型/旧版依赖**：不依赖 `node`、`jsdom`、`python3`、`luci-compat`、`sqm-scripts` 或旧版 `iptables`。
+- **保护路由器 eMMC / Flash 寿命**：运行日志、状态快照、临时锁文件全部驻留在 `/var/run/campusnet`（内存盘 `/tmp`），仅在保存配置时写入 `/etc/config/campusnet` 与 `/etc/campusnet/secrets/`。
+
+### 2. 多协议 Dr.COM 直连与凭据隔离
+- **默认 `acsetting_post`**：直连 `:801/eportal/?c=ACSetting&a=Login&url=drappall`，通过 `,0,` + `R6=0` 与 `,1,` + `R6=1` 精准注册 `#PC` / `#移动终端`，同账号双终端实测可稳定同时在线。
+- **多协议备用**：内置 Dr.COM v4.5.2 加密协议 `portal_xor`（`:803`，Base64 + XOR `0x29`）与 `portal_plain`（`:801` GET）。
+- **防共享子网串线**：登录前先向门户校验 `chkstatus` 返回的 `v4ip == 本口 IPv4`，防止共享 `/17` 子网跨口误认证。
+- **凭据只写不读**：有 `openssl-util` 时采用 **AES-256-CBC PBKDF2** 加密落盘，密码全程经 `curl -K -` stdin 传递，绝不出现在进程参数、日志或任何 RPC 响应中。
+
+### 3. 「1 电脑 + 1 手机」额度管理与一键配对
+- **可视化归属面板**：每条线路展示归属人、完整账号、门户实测在线 UID（与配置不符标红只读）、终端徽章（💻 电脑 / 📱 手机）、实时上下行速率、RTT 延迟与 CAKE 统计。
+- **强冲突校验**：后端强制校验 `(账号@运营商, 终端类型)` 唯一性，阻止误绑同终端名额导致互踢。
+- **一键配对另一终端**：在概览页点击「`+ 配对手机` / `+ 配对电脑`」，后台自动创建配套 MACVLAN 虚拟口并在服务端复制加密凭据，**无需重输密码**。
+- **临时释放名额**：支持「注销并暂停 / 恢复」，室友临时要用自己设备直连校园网时一键让出名额，不会被守护进程自动顶回。
+
+### 4. 重邮自服务集成（实查 + 精准踢旧）
+- 内置 [selfservice.uc](root/usr/lib/campusnet/selfservice.uc) 对接重邮自服务（`https://202.202.32.120:8443/Self`）：
+  - **查自服务**：实时查看该账号在学校侧登记的在线 IP、MAC 与真实终端类型，支持按会话单点踢下线；
+  - **踢旧重登**：仅踢出与当前线路**同终端类型且非本口 IP** 的旧会话，绝不误伤另一终端名额；
+  - **可选冲突自动踢旧**：内置 **180 秒冷却** 防循环；
+  - **严格安全边界**：如遇图形验证码立即中止并提示，不尝试绕过验证码。
+
+### 5. 并行守护、事件自愈与防串线探测
+- **多路并行探测**：`daemon.uc` + `worker.uc` 并发巡检（默认 4 并发），配合 `hotplug.d` 事件触发与错峰随机抖动防雪崩。
+- **自动 DHCP 自愈**：网口物理链路正常但连续 2 轮无 IPv4 时自动触发 `ubus` DHCP `renew`。
+- **`mwan3 OUTPUT` 防误标**：外网探测自动加载 `/lib/mwan3/libwrap_mwan3_sockopt.so.1.0` 并附带 `FWMARK=0x3f00`，规避 `mwan3` 随机改写本机出站标记导致的探测超时。
+- **无感增删虚拟线**：增删 MACVLAN（默认 `vepa` 模式 + 真随机本地管理 MAC `02:ca:...`）仅执行局部 `mwan3 ifup/ifdown`，不全局重启 `mwan3`，不影响其他在线线路；支持一键导入已有 `mwan3` 线路。
+
+### 6. 现代 `nftables` 加权均衡 & 上下行 `CAKE`
+- **双栈 `mwan3` 兼容**：通过 `mwan3 interfaces` + `ip -4 rule` 通用发现活跃线路与 `fwmark`，同时兼容 `mwan3-nft`（`inet mwan3`）与 ImmortalWrt `mwan3 2.12`（`ip mangle` / `iptables-nft`）。
+- **即时同步 + 零抖动下发**：守护进程每 5 秒监听 `mwan3` 在线集合变化并即时同步流控；规则未变时不 `flush` 表，不重置轮询计数。
+- **精确 TCP SYN 分流**：在独立 `table inet campusnet`（`prerouting priority -155`）中匹配 `br-lan` 的 TCP SYN，非破坏性写入 `meta mark` 与 `ct mark`，按权重 `numgen inc mod N vmap` 分流，内置每线命中 `counter`。
+- **上下行 CAKE 调优**：下行经 `ifb`（`cnq0..19`）启用 `ingress ethernet diffserv4 nat dual-dsthost`，上行启用 `ack-filter ethernet diffserv4 nat dual-srchost`；多线并发时父物理口上传带宽自动按活跃线路总上传扩容（上限 `2400mbit`），不再把所有子口总上传卡死在单线 50M。
+
+---
+
+## 架构概览
+
+```mermaid
+flowchart LR
+    UI["LuCI 前端视图<br/>overview / lines / settings.js"] -->|ubus RPC| RPCD["rpcd 后端<br/>luci.campusnet"]
+    HOTPLUG["hotplug.d<br/>95-campusnet"] -->|SIGUSR1| DAEMON["并行守护进程<br/>daemon.uc"]
+    RPCD -->|SIGHUP / SIGUSR1| DAEMON
+    DAEMON -->|并发池 max_parallel=4| WORKER["单线巡检认证<br/>worker.uc"]
+    WORKER --> PORTAL["Dr.COM 认证<br/>portal.uc"]
+    WORKER --> SELF["自服务踢旧<br/>selfservice.uc"]
+    RPCD --> NET["MACVLAN / fw4 / mwan3<br/>network.uc"]
+    DAEMON --> TRAFFIC["nftables 均衡 + CAKE<br/>traffic.uc"]
+    RPCD --> VAULT["AES-256-CBC 凭据库<br/>vault.uc"]
+    WORKER --> VAULT
+```
+
+### 目录结构
+
+```text
+campusnet-ax6000/
+├── build.py                         # 打包脚本（支持原生 apk mkpkg v3 与纯 Python APK v2）
+├── tests/
+│   └── test_project.py              # 离线验证与契约测试套件（10 项全量校验）
+├── tools/
+│   ├── check-ucode.sh               # 路由器端 ucode -c 全量语法校验脚本
+│   └── pack-v3-on-router.sh         # 路由器/Linux 端打包原生 APK v3 脚本
+└── root/
+    ├── etc/
+    │   ├── config/campusnet         # 默认 UCI 配置（含 conffiles 升级保护）
+    │   ├── init.d/campusnet         # procd 服务脚本
+    │   └── hotplug.d/iface/95-campusnet
+    └── usr/
+        ├── lib/campusnet/
+        │   ├── common.uc            # 公共工具、编码、原子锁、UCI/ubus、冲突校验
+        │   ├── vault.uc             # 只写不读加密凭据库 & 服务端安全复制
+        │   ├── portal.uc            # Dr.COM 多协议客户端 & FWMARK=0x3f00 外网探测
+        │   ├── selfservice.uc       # 重邮自服务在线查询 & 精准踢旧客户端
+        │   ├── network.uc           # MACVLAN、fw4 wan 区域与 mwan3 管理
+        │   ├── traffic.uc           # inet campusnet 加权均衡 & 上下行 CAKE 队列
+        │   ├── worker.uc            # 单线并发探测/认证/自愈执行器
+        │   └── daemon.uc            # 事件驱动并行守护进程
+        ├── libexec/rpcd/luci.campusnet
+        ├── share/luci/menu.d/luci-app-campusnet.json
+        ├── share/rpcd/acl.d/luci-app-campusnet.json
+        └── www/luci-static/resources/view/campusnet/
+            ├── overview.js          # 运行概览、额度总览、自服务弹窗、临时门户选路
+            ├── lines.js             # 线路与认证管理、一键导入 MWAN3
+            └── settings.js          # 全局参数、一键诊断、脱敏报告导出与日志
+```
+
+---
+
+## 安装与部署（OpenWrt / ImmortalWrt 25.12）
+
+### 1. 安装路由器前置依赖
+
+在路由器 SSH 中执行：
+
+```sh
+apk update
+apk add luci-base ucode ucode-mod-fs ucode-mod-uci ucode-mod-ubus \
+    rpcd curl mwan3 firewall4 nftables \
+    kmod-macvlan kmod-ifb kmod-sched-core kmod-sched-cake tc-tiny \
+    openssl-util
+```
+
+> `openssl-util` 为可选推荐项：安装后自动启用 `AES-256-CBC PBKDF2` 加密存储凭据；未安装时自动降级为 `0600` 权限隔离文件。
+
+### 2. 部署插件文件
+
+#### 方式 A：直接同步文件上机（推荐，兼容所有 25.12 固件）
+
+> 部分 ImmortalWrt 25.12 固件内置的 `apk-mbedtls` 会拒绝未签名纯 Python 生成的 v2 `.apk` 包，直接同步 `root/` 目录文件是最稳妥的部署方式。
+
+在 **Windows PowerShell** 中使用传统 SCP 模式（`-O`）：
+
+```powershell
+scp -O -r .\root\* root@192.168.1.1:/
+```
+
+随后在 **路由器 SSH** 中清理可能的 CRLF 换行符、补齐权限并校验启动：
+
+```sh
+find /etc/init.d/campusnet /etc/hotplug.d/iface/95-campusnet /etc/config/campusnet \
+     /usr/lib/campusnet /usr/libexec/rpcd/luci.campusnet \
+     /usr/share/luci/menu.d/luci-app-campusnet.json \
+     /usr/share/rpcd/acl.d/luci-app-campusnet.json \
+     /www/luci-static/resources/view/campusnet -type f -exec sed -i 's/\r$//' {} +
+
+chmod 755 /etc/init.d/campusnet /etc/hotplug.d/iface/95-campusnet \
+          /usr/lib/campusnet/daemon.uc /usr/lib/campusnet/worker.uc \
+          /usr/libexec/rpcd/luci.campusnet
+chmod 600 /etc/config/campusnet
+
+# 语法自检（全部输出 OK 即通过）
+for f in /usr/lib/campusnet/daemon.uc /usr/lib/campusnet/worker.uc /usr/libexec/rpcd/luci.campusnet; do
+    ucode -c "$f" && echo "OK: $f"
+done
+
+# 启用并启动服务
+/etc/init.d/rpcd restart
+/etc/init.d/campusnet enable
+/etc/init.d/campusnet restart
+```
+
+#### 方式 B：打包原生 APK v3 安装（Linux / 带完整 `apk mkpkg` 环境）
+
+```sh
+sh tools/pack-v3-on-router.sh
+# 上传到路由器后安装：
+apk add --allow-untrusted /tmp/luci-app-campusnet-ax6000-2.3.0-r1-v3.apk
+/etc/init.d/rpcd restart
+/etc/init.d/campusnet enable && /etc/init.d/campusnet restart
+```
+
+### 3. 首次配置
+
+1. 刷新 LuCI 管理后台，进入 **服务 → CampusNet 聚合**；
+2. 在 **线路与认证** 中编辑主口 `wan`，填写归属人、学号/账号、运营商、终端类型与密码；
+3. 点击 **＋ 新增虚拟线路**（或先在概览页对已有账号点击 **+ 配对手机 / + 配对电脑** 一键复用密码创建配套线）；
+4. 如需自动负载均衡与队列控制，进入 **高级设置** 开启「启用流控模块」并点击「保存并应用」。
+
+---
+
+## 调优与排坑指南
+
+- **关闭 Flow Offloading**：若在「网络 → 防火墙」开启了软件或硬件流量分载（Flow Offloading），流量可能绕过 `nftables` TCP 加权分流或 `CAKE` 队列。概览页与「一键诊断」会自动检测并给出提示。
+- **高带宽多线（8–15 线，400–750 Mbps）建议**：当总带宽超过 300 Mbps 时，建议在「高级设置」中关闭 CAKE 队列，仅保留 `weighted_rr` 加权 TCP 均衡以释放更多 CPU 余量并跑满聚合带宽；4 线以下对延迟敏感（游戏/语音）可保持开启 CAKE `diffserv4`。
+- **门户与自服务防串线**：插件会自动在 `mwan3` 中置顶 `campus_portal`（`192.168.200.0/24`）和 `campus_self`（`202.202.32.0/24`）直连规则（`use_policy='default'`），避免访问认证页或自服务被均衡到其他接口。
+- **常用命令行诊断**：
+  ```sh
+  ubus call luci.campusnet diagnose
+  ubus call luci.campusnet status
+  ubus call luci.campusnet traffic_sync
+  ubus call luci.campusnet self_online '{"iface":"wan"}'
+  mwan3 interfaces
+  nft list table inet campusnet
+  tc -s qdisc show | grep -A1 cake
+  ```
+
+---
+
+## 本地开发与离线测试
+
+本项目提供零路由器依赖的本地构建与静态/契约测试脚本（需要 Python 3）：
+
+```sh
+python3 build.py
+python3 tests/test_project.py
+```
+
+在路由器上可运行全量字节码编译校验：
+
+```sh
+sh tools/check-ucode.sh
+```
+
+---
+
+## 安全与免责声明
+
+- 本项目仅供校园网个人合法账号的路由器自动化认证与多线管理使用，请严格遵守所在高校及运营商的网络使用规范。
+- 本项目**不包含**任何绕过图形验证码（CAPTCHA）、破解账号或突破计费限制的功能；自服务遇到验证码时会自动停止操作。
+
+## License
+
+本项目基于 [MIT License](LICENSE) 开源。

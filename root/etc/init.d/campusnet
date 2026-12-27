@@ -1,0 +1,25 @@
+#!/bin/sh /etc/rc.common
+START=98
+STOP=10
+USE_PROCD=1
+
+start_service() {
+	mkdir -p /var/run/campusnet /etc/campusnet/secrets
+	chmod 700 /etc/campusnet /etc/campusnet/secrets /var/run/campusnet
+
+	procd_open_instance daemon
+	procd_set_param command /usr/bin/ucode /usr/lib/campusnet/daemon.uc
+	procd_set_param respawn 3600 5 5
+	procd_set_param stdout 0
+	procd_set_param stderr 1
+	procd_set_param term_timeout 15
+	procd_close_instance
+}
+
+reload_service() {
+	kill -HUP "$(cat /var/run/campusnet/daemon.pid 2>/dev/null)" 2>/dev/null || restart
+}
+
+service_triggers() {
+	procd_add_reload_trigger "campusnet"
+}

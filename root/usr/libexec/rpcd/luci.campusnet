@@ -1,0 +1,725 @@
+#!/usr/bin/ucode
+// Native rpcd ubus backend v2.2.0 for luci-app-campusnet (OpenWrt / ImmortalWrt 25.12).
+// Passwords are strictly write-only and never returned in any RPC response.
+import * as fs from 'fs';
+import { cursor } from 'uci';
+import {
+	VERSION, STATE_FILE, PID_FILE, RUN_DIR, to_str, load_config, parse_json_safe,
+	resolve_iface_runtime, discover_base_device, full_account, find_slot_conflict,
+	is_safe_iface, is_valid_ipv4, is_valid_mac, try_lock, release_lock,
+	exec_cmd, shell_quote, read_logs, log_msg
+} from '/usr/lib/campusnet/common.uc';
+import { set_secret, get_secret, has_secret, delete_secret, copy_secret } from '/usr/lib/campusnet/vault.uc';
+import { check_status, login, logout } from '/usr/lib/campusnet/portal.uc';
+import { query_online_sessions, kick_conflicting_sessions } from '/usr/lib/campusnet/selfservice.uc';
+import {
+	add_virtual_line, delete_virtual_line, set_line_mac, import_existing_lines,
+	list_mwan3_status, list_system_ifaces
+} from '/usr/lib/campusnet/network.uc';
+import { detect_mwan3_table, sync_traffic, check_flow_offloading, get_cake_stats } from '/usr/lib/campusnet/traffic.uc';
+
+const PORTAL_RULE_FILE = RUN_DIR + '/portal_select.json';
+
+function notify_daemon(sig) {
+	let pid = trim(fs.readfile(PID_FILE) || '');
+	if (pid && match(pid, /^[0-9]+$/)) {
+		exec_cmd(`kill -${sig} ${pid}`);
+	}
+}
+
+function read_input() {
+	let raw = fs.stdin.read('all');
+	return parse_json_safe(raw) || {};
+}
+
+function reply(obj) {
+	print(sprintf('%J\n', obj));
+}
+
+function read_portal_select() {
+	let s = parse_json_safe(fs.readfile(PORTAL_RULE_FILE) || '');
+	if (!s || (s.expires && time() > s.expires)) return null;
+	return s;
+}
+
+function build_account_summary(rows) {
+	let map = {};
+	for (let r in rows) {
+		if (!r.account_full) continue;
+		let key = lc(r.account_full);
+		if (!map[key]) {
+			map[key] = {
+				account_full: r.account_full,
+				owner: r.owner || '',
+				desktop: null,
+				mobile: null,
+			};
+		}
+		if (r.owner && !map[key].owner) map[key].owner = r.owner;
+		let slot_info = {
+			iface: r.iface,
+			auth_status: r.auth_status,
+			mwan3: r.mwan3,
+			ip: r.ip,
+			has_password: r.has_password,
+		};
+		if (r.terminal == 'mobile') map[key].mobile = slot_info;
+		else map[key].desktop = slot_info;
+	}
+	let list = [];
+	for (let k in keys(map)) push(list, map[k]);
+	return list;
+}
+
+function build_status() {
+	let cfg = load_config();
+	let snap = parse_json_safe(fs.readfile(STATE_FILE) || '') || { lines: {}, traffic: {} };
+	let mwan = list_mwan3_status();
+	let cake = get_cake_stats();
+	let offload = check_flow_offloading();
+	let base_dev = discover_base_device(cfg.globals);
+
+	let rows = [];
+	let online_count = 0;
+	let total_rx_mbps = 0.0;
+	let total_tx_mbps = 0.0;
+
+	for (let l in cfg.lines) {
+		let rt = resolve_iface_runtime(l.iface, l.device);
+		let st = snap.lines?.[l.iface] || {};
+		let mw = mwan[l.iface] || 'unknown';
+		if (st.status == 'online' || mw == 'online') online_count++;
+		let rx_mbps = st.rx_mbps || 0;
+		let tx_mbps = st.tx_mbps || 0;
+		total_rx_mbps += rx_mbps;
+		total_tx_mbps += tx_mbps;
+		let acc_full = full_account(l.account, l.isp);
+		push(rows, {
+			name: l.name,
+			iface: l.iface,
+			enabled: l.enabled,
+			auto_reauth: l.auto_reauth,
+			owner: l.owner || '',
+			account: l.account || '',
+			account_full: acc_full,
+			has_password: has_secret(l.iface),
+			isp: l.isp,
+			terminal: l.terminal,
+			protocol: l.protocol || '',
+			weight: l.weight,
+			down_mbit: l.down_mbit,
+			up_mbit: l.up_mbit,
+			dev: rt.dev,
+			ip: rt.ip,
+			mac: rt.mac,
+			carrier: rt.carrier,
+			up: rt.up,
+			uptime: rt.uptime || 0,
+			rx_bytes: rt.rx_bytes || 0,
+			tx_bytes: rt.tx_bytes || 0,
+			rx_mbps,
+			tx_mbps,
+			rtt_ms: st.rtt_ms || 0,
+			mwan3: mw,
+			auth_status: st.status || 'unknown',
+			auth_msg: st.msg || '等待检测',
+			online_uid: st.online_uid || '',
+			online_terminal: st.online_terminal || '',
+			mismatch: !!st.mismatch,
+			last_check: st.last_check || 0,
+			last_ok: st.last_ok || 0,
+			cake_down: cake.down_by_iface?.[l.iface] || null,
+			cake_up: rt.dev ? (cake.by_dev?.[rt.dev] || null) : null,
+		});
+	}
+	return {
+		ok: true,
+		version: VERSION,
+		base_dev,
+		online_count,
+		total_count: length(rows),
+		total_rx_mbps,
+		total_tx_mbps,
+		globals: cfg.globals,
+		traffic: {
+			...(snap.traffic || {}),
+			offload,
+		},
+		portal_select: read_portal_select(),
+		accounts: build_account_summary(rows),
+		lines: rows,
+		sys_ifaces: list_system_ifaces(),
+		daemon_running: !!fs.stat(PID_FILE),
+		ts: time(),
+	};
+}
+
+const methods = {
+	status: {},
+	lines: {},
+	logs: {},
+	diagnose: {},
+	diag_bundle: {},
+	import_existing: {},
+	save_global: {
+		portal: 'string',
+		portal_port: 0,
+		logout_port: 0,
+		self_service_url: 'string',
+		auto_kick_conflict: true,
+		auth_protocol: 'string',
+		program_index: 'string',
+		page_index: 'string',
+		base_iface: 'string',
+		base_device: 'string',
+		macvlan_mode: 'string',
+		traffic_enabled: true,
+		balance_mode: 'string',
+		cake_enabled: true,
+		cake_diffserv: 'string',
+		default_down_mbit: 0,
+		default_up_mbit: 0,
+		check_interval: 0,
+		max_parallel: 0,
+		auto_dhcp_recover: true,
+		jitter_max: 0,
+		fail_threshold: 0,
+		max_backoff: 0,
+		require_https: true,
+		enabled: true,
+	},
+	save_line: {
+		iface: 'string',
+		enabled: true,
+		auto_reauth: true,
+		owner: 'string',
+		account: 'string',
+		password: 'string',
+		isp: 'string',
+		terminal: 'string',
+		protocol: 'string',
+		mac: 'string',
+		weight: 0,
+		down_mbit: 0,
+		up_mbit: 0,
+	},
+	line_add: {
+		owner: 'string',
+		account: 'string',
+		password: 'string',
+		isp: 'string',
+		terminal: 'string',
+		mac: 'string',
+		weight: 0,
+		down_mbit: 0,
+		up_mbit: 0,
+	},
+	line_delete: {
+		iface: 'string',
+	},
+	pair_slot: {
+		src_iface: 'string',
+	},
+	login: {
+		iface: 'string',
+	},
+	logout: {
+		iface: 'string',
+	},
+	self_online: {
+		iface: 'string',
+	},
+	kick_session: {
+		iface: 'string',
+		sessionid: 'string',
+	},
+	kick_and_login: {
+		iface: 'string',
+	},
+	pause_line: {
+		iface: 'string',
+		do_logout: true,
+	},
+	resume_line: {
+		iface: 'string',
+	},
+	renew_dhcp: {
+		iface: 'string',
+	},
+	login_all: {},
+	traffic_sync: {},
+	select_portal: {
+		client: 'string',
+		iface: 'string',
+	},
+	clear_portal: {},
+};
+
+let action = ARGV[0];
+if (action == 'list') {
+	reply(methods);
+	exit(0);
+}
+
+if (action != 'call') {
+	reply({ ok: false, error: 'invalid_action' });
+	exit(1);
+}
+
+let method = ARGV[1];
+let args = read_input();
+
+if (method == 'status' || method == 'lines') {
+	reply(build_status());
+} else if (method == 'logs') {
+	reply({ ok: true, logs: read_logs(150) });
+} else if (method == 'diagnose') {
+	let cfg = load_config();
+	let base_dev = discover_base_device(cfg.globals);
+	let offload = check_flow_offloading();
+	let items = [];
+	push(items, { name: '主物理 WAN 设备', ok: !!fs.stat('/sys/class/net/' + base_dev), detail: base_dev });
+	let mw_tbl = detect_mwan3_table();
+	push(items, { name: 'MWAN3 nftables 表', ok: !!mw_tbl, detail: mw_tbl ? mw_tbl.label : '未检测到 inet mwan3 或 ip mangle（请确认 mwan3 已启动）' });
+	push(items, { name: 'CAKE 内核模块', ok: exec_cmd('tc qdisc help').rc == 0 && !!fs.stat('/sys/module/sch_cake'), detail: 'sch_cake / ifb (' + (cfg.globals.cake_diffserv || 'diffserv4') + ')' });
+	push(items, { name: 'Flow Offloading 状态', ok: !offload.active, detail: offload.active ? '已开启（可能绕过 CAKE 队列或 TCP 均衡，建议关闭测试）' : '已关闭（流控与均衡路径完整）' });
+	let has_ssl = exec_cmd('command -v openssl').rc == 0;
+	push(items, { name: 'OpenSSL 凭据加密', ok: has_ssl, detail: has_ssl ? 'AES-256-CBC PBKDF2' : '降级为 0600 隔离存储（建议 apk add openssl-util）' });
+	let rt = resolve_iface_runtime(cfg.globals.base_iface, base_dev);
+	if (rt.dev && rt.ip) {
+		let chk = check_status(cfg.globals, rt.dev);
+		push(items, { name: '认证门户可达性', ok: chk.state == 'online' || chk.state == 'offline', detail: sprintf('%s (%s)', cfg.globals.portal, chk.state) });
+	}
+	reply({ ok: true, items });
+} else if (method == 'diag_bundle') {
+	// Sanitized diagnostic bundle (zero accounts, zero passwords, zero real MACs/IPs)
+	let st = build_status();
+	let release = trim(fs.readfile('/etc/openwrt_release') || '');
+	let sanitized_lines = map(st.lines, (l) => ({
+		iface: l.iface,
+		dev: l.dev,
+		enabled: l.enabled,
+		auto_reauth: l.auto_reauth,
+		terminal: l.terminal,
+		isp: l.isp,
+		has_password: l.has_password,
+		weight: l.weight,
+		down_mbit: l.down_mbit,
+		up_mbit: l.up_mbit,
+		carrier: l.carrier,
+		up: l.up,
+		mwan3: l.mwan3,
+		auth_status: l.auth_status,
+		rtt_ms: l.rtt_ms,
+		cake_down_drops: l.cake_down ? l.cake_down.drops : null,
+		cake_up_drops: l.cake_up ? l.cake_up.drops : null,
+	}));
+	reply({
+		ok: true,
+		bundle: {
+			version: VERSION,
+			arch: exec_cmd('uname -m').out,
+			release,
+			base_dev: st.base_dev,
+			daemon_running: st.daemon_running,
+			online_count: st.online_count,
+			total_count: st.total_count,
+			nft_tables: exec_cmd('nft list tables inet').out,
+			traffic: st.traffic,
+			globals: {
+				auth_protocol: st.globals.auth_protocol,
+				macvlan_mode: st.globals.macvlan_mode,
+				traffic_enabled: st.globals.traffic_enabled,
+				balance_mode: st.globals.balance_mode,
+				cake_enabled: st.globals.cake_enabled,
+				cake_diffserv: st.globals.cake_diffserv,
+				max_parallel: st.globals.max_parallel,
+				auto_dhcp_recover: st.globals.auto_dhcp_recover,
+			},
+			lines: sanitized_lines,
+		},
+	});
+} else if (method == 'import_existing') {
+	let cfg = load_config();
+	let imported = import_existing_lines(cfg.globals);
+	notify_daemon('HUP');
+	reply({ ok: true, imported, count: length(imported) });
+} else if (method == 'save_global') {
+	let ctx = cursor();
+	if (args.portal != null && is_valid_ipv4(args.portal)) ctx.set('campusnet', 'main', 'portal', args.portal);
+	if (args.portal_port != null) ctx.set('campusnet', 'main', 'portal_port', to_str(int(args.portal_port)));
+	if (args.logout_port != null) ctx.set('campusnet', 'main', 'logout_port', to_str(int(args.logout_port)));
+	if (args.self_service_url != null && match(trim(args.self_service_url), /^https?:\/\//))
+		ctx.set('campusnet', 'main', 'self_service_url', trim(args.self_service_url));
+	if (args.auto_kick_conflict != null) ctx.set('campusnet', 'main', 'auto_kick_conflict', args.auto_kick_conflict ? '1' : '0');
+	if (args.auth_protocol != null && index([ 'portal_xor', 'acsetting_post', 'portal_plain' ], args.auth_protocol) >= 0)
+		ctx.set('campusnet', 'main', 'auth_protocol', args.auth_protocol);
+	if (args.program_index != null) ctx.set('campusnet', 'main', 'program_index', trim(args.program_index));
+	if (args.page_index != null) ctx.set('campusnet', 'main', 'page_index', trim(args.page_index));
+	if (args.base_iface != null && is_safe_iface(args.base_iface)) ctx.set('campusnet', 'main', 'base_iface', args.base_iface);
+	if (args.base_device != null) ctx.set('campusnet', 'main', 'base_device', trim(args.base_device));
+	if (args.macvlan_mode != null && index([ 'vepa', 'private', 'bridge' ], args.macvlan_mode) >= 0)
+		ctx.set('campusnet', 'main', 'macvlan_mode', args.macvlan_mode);
+	if (args.enabled != null) ctx.set('campusnet', 'main', 'enabled', args.enabled ? '1' : '0');
+	if (args.traffic_enabled != null) ctx.set('campusnet', 'main', 'traffic_enabled', args.traffic_enabled ? '1' : '0');
+	if (args.balance_mode != null && index([ 'weighted_rr', 'mwan3_native' ], args.balance_mode) >= 0)
+		ctx.set('campusnet', 'main', 'balance_mode', args.balance_mode);
+	if (args.cake_enabled != null) ctx.set('campusnet', 'main', 'cake_enabled', args.cake_enabled ? '1' : '0');
+	if (args.cake_diffserv != null && index([ 'diffserv4', 'besteffort', 'diffserv3' ], args.cake_diffserv) >= 0)
+		ctx.set('campusnet', 'main', 'cake_diffserv', args.cake_diffserv);
+	if (args.default_down_mbit != null) ctx.set('campusnet', 'main', 'default_down_mbit', to_str(int(args.default_down_mbit)));
+	if (args.default_up_mbit != null) ctx.set('campusnet', 'main', 'default_up_mbit', to_str(int(args.default_up_mbit)));
+	if (args.check_interval != null) ctx.set('campusnet', 'main', 'check_interval', to_str(int(args.check_interval)));
+	if (args.max_parallel != null && int(args.max_parallel) >= 1 && int(args.max_parallel) <= 8)
+		ctx.set('campusnet', 'main', 'max_parallel', to_str(int(args.max_parallel)));
+	if (args.auto_dhcp_recover != null) ctx.set('campusnet', 'main', 'auto_dhcp_recover', args.auto_dhcp_recover ? '1' : '0');
+	if (args.jitter_max != null) ctx.set('campusnet', 'main', 'jitter_max', to_str(int(args.jitter_max)));
+	if (args.fail_threshold != null) ctx.set('campusnet', 'main', 'fail_threshold', to_str(int(args.fail_threshold)));
+	if (args.max_backoff != null) ctx.set('campusnet', 'main', 'max_backoff', to_str(int(args.max_backoff)));
+	if (args.require_https != null) ctx.set('campusnet', 'main', 'require_https', args.require_https ? '1' : '0');
+	ctx.commit('campusnet');
+	notify_daemon('HUP');
+	let cfg = load_config();
+	let t = sync_traffic(cfg);
+	reply({ ok: true, traffic: t });
+} else if (method == 'save_line') {
+	let iface = args.iface;
+	if (!is_safe_iface(iface)) {
+		reply({ ok: false, error: '非法接口名' });
+		exit(0);
+	}
+	let cfg = load_config();
+	let cur = filter(cfg.lines, (l) => l.iface == iface)[0] || {};
+	let next_acc = (args.account != null) ? trim(args.account) : (cur.account || '');
+	let next_isp = (args.isp != null && index([ 'telecom', 'cmcc', 'unicom', 'xyw', 'none' ], args.isp) >= 0) ? args.isp : (cur.isp || 'cmcc');
+	let next_term = (args.terminal != null && index([ 'desktop', 'mobile' ], args.terminal) >= 0) ? args.terminal : (cur.terminal || 'desktop');
+
+	let conflict = find_slot_conflict(cfg.lines, iface, next_acc, next_isp, next_term);
+	if (conflict) {
+		let label = next_term == 'mobile' ? '手机端' : '电脑端';
+		reply({ ok: false, error: sprintf('重复占用冲突: 账号 %s 的「%s」名额已被线路 %s 占用（学校限制每人 1 手机 + 1 电脑）', full_account(next_acc, next_isp), label, conflict.iface) });
+		exit(0);
+	}
+
+	let ctx = cursor();
+	if (!ctx.get('campusnet', iface)) {
+		ctx.set('campusnet', iface, 'line');
+		ctx.set('campusnet', iface, 'iface', iface);
+	}
+	if (args.enabled != null) ctx.set('campusnet', iface, 'enabled', args.enabled ? '1' : '0');
+	if (args.auto_reauth != null) ctx.set('campusnet', iface, 'auto_reauth', args.auto_reauth ? '1' : '0');
+	if (args.owner != null) ctx.set('campusnet', iface, 'owner', trim(args.owner));
+	if (args.account != null) ctx.set('campusnet', iface, 'account', next_acc);
+	ctx.set('campusnet', iface, 'isp', next_isp);
+	ctx.set('campusnet', iface, 'terminal', next_term);
+	if (args.protocol != null) ctx.set('campusnet', iface, 'protocol', args.protocol);
+	if (args.weight != null && int(args.weight) >= 1) ctx.set('campusnet', iface, 'weight', to_str(int(args.weight)));
+	if (args.down_mbit != null) ctx.set('campusnet', iface, 'down_mbit', args.down_mbit > 0 ? to_str(int(args.down_mbit)) : '');
+	if (args.up_mbit != null) ctx.set('campusnet', iface, 'up_mbit', args.up_mbit > 0 ? to_str(int(args.up_mbit)) : '');
+	ctx.commit('campusnet');
+
+	if (args.mac != null && length(trim(args.mac)) > 0) {
+		if (!is_valid_mac(trim(args.mac))) {
+			reply({ ok: false, error: 'MAC 地址格式无效' });
+			exit(0);
+		}
+		set_line_mac(iface, trim(args.mac));
+	}
+	if (args.password != null && length(args.password) > 0) {
+		if (!set_secret(iface, args.password)) {
+			reply({ ok: false, error: '密码保存失败' });
+			exit(0);
+		}
+	}
+	notify_daemon('HUP');
+	log_msg('info', sprintf('[%s] 线路配置已更新 (%s / %s / %s)', iface, args.owner || cur.owner || '-', full_account(next_acc, next_isp), next_term));
+	reply({ ok: true });
+} else if (method == 'line_add') {
+	let cfg = load_config();
+	let acc = trim(args.account || '');
+	let isp = args.isp || 'cmcc';
+	let term = args.terminal == 'mobile' ? 'mobile' : 'desktop';
+	let conflict = find_slot_conflict(cfg.lines, '', acc, isp, term);
+	if (conflict) {
+		let label = term == 'mobile' ? '手机端' : '电脑端';
+		reply({ ok: false, error: sprintf('重复占用冲突: 账号 %s 的「%s」名额已被线路 %s 占用', full_account(acc, isp), label, conflict.iface) });
+		exit(0);
+	}
+	let r = add_virtual_line(cfg.globals, { weight: args.weight || 1, mac: args.mac || '' });
+	if (!r.ok) {
+		reply(r);
+		exit(0);
+	}
+	let ctx = cursor();
+	ctx.set('campusnet', r.iface, 'line');
+	ctx.set('campusnet', r.iface, 'iface', r.iface);
+	ctx.set('campusnet', r.iface, 'device', r.dev);
+	ctx.set('campusnet', r.iface, 'owner', trim(args.owner || ''));
+	ctx.set('campusnet', r.iface, 'enabled', acc ? '1' : '0');
+	ctx.set('campusnet', r.iface, 'auto_reauth', '1');
+	ctx.set('campusnet', r.iface, 'account', acc);
+	ctx.set('campusnet', r.iface, 'isp', isp);
+	ctx.set('campusnet', r.iface, 'terminal', term);
+	ctx.set('campusnet', r.iface, 'weight', to_str(r.weight || 1));
+	if (args.down_mbit && int(args.down_mbit) > 0) ctx.set('campusnet', r.iface, 'down_mbit', to_str(int(args.down_mbit)));
+	if (args.up_mbit && int(args.up_mbit) > 0) ctx.set('campusnet', r.iface, 'up_mbit', to_str(int(args.up_mbit)));
+	ctx.commit('campusnet');
+	if (args.password && length(args.password) > 0) set_secret(r.iface, args.password);
+	notify_daemon('HUP');
+	reply({ ok: true, iface: r.iface, dev: r.dev, mac: r.mac });
+} else if (method == 'pair_slot') {
+	// 1-click pairing: create companion desktop/mobile virtual line & copy encrypted secret server-side
+	let cfg = load_config();
+	let src = filter(cfg.lines, (l) => l.iface == args.src_iface)[0];
+	if (!src || !src.account) {
+		reply({ ok: false, error: '源线路未配置账号' });
+		exit(0);
+	}
+	let target_term = src.terminal == 'mobile' ? 'desktop' : 'mobile';
+	let conflict = find_slot_conflict(cfg.lines, '', src.account, src.isp, target_term);
+	if (conflict) {
+		reply({ ok: false, error: '该账号的两个终端名额（电脑+手机）已全部占用' });
+		exit(0);
+	}
+	let r = add_virtual_line(cfg.globals, { weight: src.weight || 1 });
+	if (!r.ok) {
+		reply(r);
+		exit(0);
+	}
+	let ctx = cursor();
+	ctx.set('campusnet', r.iface, 'line');
+	ctx.set('campusnet', r.iface, 'iface', r.iface);
+	ctx.set('campusnet', r.iface, 'device', r.dev);
+	ctx.set('campusnet', r.iface, 'owner', src.owner || '');
+	ctx.set('campusnet', r.iface, 'enabled', '1');
+	ctx.set('campusnet', r.iface, 'auto_reauth', '1');
+	ctx.set('campusnet', r.iface, 'account', src.account);
+	ctx.set('campusnet', r.iface, 'isp', src.isp);
+	ctx.set('campusnet', r.iface, 'terminal', target_term);
+	ctx.set('campusnet', r.iface, 'protocol', src.protocol || '');
+	ctx.set('campusnet', r.iface, 'weight', to_str(src.weight || 1));
+	if (src.down_mbit) ctx.set('campusnet', r.iface, 'down_mbit', to_str(src.down_mbit));
+	if (src.up_mbit) ctx.set('campusnet', r.iface, 'up_mbit', to_str(src.up_mbit));
+	ctx.commit('campusnet');
+	let copied = copy_secret(src.iface, r.iface);
+	notify_daemon('HUP');
+	log_msg('info', sprintf('已为 %s (%s) 一键配对 %s 线路 %s (%s)', src.owner || '-', full_account(src.account, src.isp), target_term, r.iface, r.dev));
+	reply({ ok: true, iface: r.iface, dev: r.dev, terminal: target_term, secret_copied: copied });
+} else if (method == 'line_delete') {
+	let cfg = load_config();
+	let iface = args.iface;
+	let r = delete_virtual_line(cfg.globals, iface);
+	if (!r.ok) {
+		reply(r);
+		exit(0);
+	}
+	let ctx = cursor();
+	ctx.delete('campusnet', iface);
+	ctx.commit('campusnet');
+	delete_secret(iface);
+	notify_daemon('HUP');
+	reply(r);
+} else if (method == 'login') {
+	let cfg = load_config();
+	let line = filter(cfg.lines, (l) => l.iface == args.iface)[0];
+	if (!line) {
+		reply({ ok: false, error: '未找到线路配置' });
+		exit(0);
+	}
+	let lk = try_lock(line.iface);
+	if (!lk) {
+		reply({ ok: false, error: '该线路正在执行认证操作，请稍候重试' });
+		exit(0);
+	}
+	let resp = null;
+	try {
+		let secret = get_secret(line.iface);
+		if (!line.account || !secret) {
+			resp = { ok: false, error: '请先填写账号并设置密码' };
+		} else {
+			let rt = resolve_iface_runtime(line.iface, line.device);
+			if (!rt.dev || !rt.ip) {
+				resp = { ok: false, error: '接口未就绪或没有 IPv4' };
+			} else {
+				let res = login(cfg.globals, line, rt, secret);
+				log_msg(res.code == 'ok' ? 'info' : 'warn', sprintf('[%s] 手动认证 (%s/%s): %s', line.iface, full_account(line.account, line.isp), line.terminal, res.msg));
+				notify_daemon('USR1');
+				resp = { ok: res.code == 'ok' || res.code == 'already_online', ...res };
+			}
+		}
+	} catch (e) {
+		resp = { ok: false, error: '认证异常: ' + to_str(e) };
+	}
+	release_lock(lk);
+	reply(resp);
+} else if (method == 'logout') {
+	let cfg = load_config();
+	let lk = try_lock(args.iface);
+	if (!lk) {
+		reply({ ok: false, error: '该线路正在操作中，请稍候' });
+		exit(0);
+	}
+	let resp = null;
+	try {
+		let rt = resolve_iface_runtime(args.iface, '');
+		if (!rt.dev || !rt.ip) {
+			resp = { ok: false, error: '接口未就绪' };
+		} else {
+			resp = logout(cfg.globals, rt);
+			log_msg('info', sprintf('[%s] 手动注销: %s', args.iface, resp.msg));
+			notify_daemon('USR1');
+		}
+	} catch (e) {
+		resp = { ok: false, error: '注销异常: ' + to_str(e) };
+	}
+	release_lock(lk);
+	reply(resp);
+} else if (method == 'self_online') {
+	let cfg = load_config();
+	let line = filter(cfg.lines, (l) => l.iface == args.iface)[0];
+	if (!line || !line.account) {
+		reply({ ok: false, error: '未找到线路或账号未配置', sessions: [] });
+		exit(0);
+	}
+	let secret = get_secret(line.iface);
+	if (!secret) {
+		reply({ ok: false, error: '未保存密码', sessions: [] });
+		exit(0);
+	}
+	reply(query_online_sessions(cfg.globals, line.account, secret));
+} else if (method == 'kick_session') {
+	let cfg = load_config();
+	let line = filter(cfg.lines, (l) => l.iface == args.iface)[0];
+	if (!line || !line.account || !args.sessionid) {
+		reply({ ok: false, error: '参数无效' });
+		exit(0);
+	}
+	let secret = get_secret(line.iface);
+	if (!secret) {
+		reply({ ok: false, error: '未保存密码' });
+		exit(0);
+	}
+	let kr = kick_conflicting_sessions(cfg.globals, line.account, secret, '', '', args.sessionid);
+	notify_daemon('USR1');
+	reply(kr);
+} else if (method == 'kick_and_login') {
+	let cfg = load_config();
+	let line = filter(cfg.lines, (l) => l.iface == args.iface)[0];
+	if (!line) {
+		reply({ ok: false, error: '未找到线路配置' });
+		exit(0);
+	}
+	let lk = try_lock(line.iface);
+	if (!lk) {
+		reply({ ok: false, error: '该线路正在操作中，请稍候' });
+		exit(0);
+	}
+	let resp = null;
+	try {
+		let secret = get_secret(line.iface);
+		let rt = resolve_iface_runtime(line.iface, line.device);
+		if (!line.account || !secret) {
+			resp = { ok: false, error: '请先填写账号并保存密码' };
+		} else if (!rt.dev || !rt.ip) {
+			resp = { ok: false, error: '接口未就绪或无 IPv4' };
+		} else {
+			let kr = kick_conflicting_sessions(cfg.globals, line.account, secret, line.terminal, rt.ip, null);
+			if (!kr.ok) {
+				resp = { ok: false, error: '自服务踢下线失败: ' + (kr.error || '') };
+			} else {
+				if (length(kr.kicked) > 0) sleep(2000);
+				let res = login(cfg.globals, line, rt, secret);
+				let prefix = length(kr.kicked) > 0 ? sprintf('已踢出 %d 个旧会话，', length(kr.kicked)) : '无冲突旧会话，';
+				log_msg(res.code == 'ok' ? 'info' : 'warn', sprintf('[%s] 踢旧重登: %s%s', line.iface, prefix, res.msg));
+				notify_daemon('USR1');
+				resp = { ok: res.code == 'ok' || res.code == 'already_online', kicked: kr.kicked, ...res, msg: prefix + res.msg };
+			}
+		}
+	} catch (e) {
+		resp = { ok: false, error: '踢旧重登异常: ' + to_str(e) };
+	}
+	release_lock(lk);
+	reply(resp);
+} else if (method == 'pause_line') {
+	if (!is_safe_iface(args.iface)) {
+		reply({ ok: false, error: '非法接口名' });
+		exit(0);
+	}
+	let ctx = cursor();
+	ctx.set('campusnet', args.iface, 'auto_reauth', '0');
+	ctx.commit('campusnet');
+	let lo_msg = '已暂停自动重连';
+	if (args.do_logout) {
+		let cfg = load_config();
+		let rt = resolve_iface_runtime(args.iface, '');
+		if (rt.dev && rt.ip) {
+			let lo = logout(cfg.globals, rt);
+			lo_msg = lo.ok ? '已注销并暂停自动重连（名额已释放给室友）' : ('已暂停自动重连（注销: ' + lo.msg + '）');
+		}
+	}
+	log_msg('info', sprintf('[%s] %s', args.iface, lo_msg));
+	notify_daemon('HUP');
+	reply({ ok: true, msg: lo_msg });
+} else if (method == 'resume_line') {
+	if (!is_safe_iface(args.iface)) {
+		reply({ ok: false, error: '非法接口名' });
+		exit(0);
+	}
+	let ctx = cursor();
+	ctx.set('campusnet', args.iface, 'enabled', '1');
+	ctx.set('campusnet', args.iface, 'auto_reauth', '1');
+	ctx.commit('campusnet');
+	log_msg('info', sprintf('[%s] 已恢复自动重连', args.iface));
+	notify_daemon('HUP');
+	reply({ ok: true, msg: '已恢复自动重连并触发检测' });
+} else if (method == 'renew_dhcp') {
+	if (!is_safe_iface(args.iface)) {
+		reply({ ok: false, error: '非法接口名' });
+		exit(0);
+	}
+	let r = exec_cmd('ubus call network.interface.' + shell_quote(args.iface) + ' renew');
+	log_msg('info', sprintf('[%s] 手动触发 DHCP 续期 (rc=%d)', args.iface, r.rc));
+	notify_daemon('USR1');
+	reply({ ok: r.rc == 0, msg: r.rc == 0 ? '已触发 DHCP 续期' : '续期失败' });
+} else if (method == 'login_all') {
+	notify_daemon('HUP');
+	reply({ ok: true, msg: '已触发全部线路并行检查与认证' });
+} else if (method == 'traffic_sync') {
+	let cfg = load_config();
+	reply({ ok: true, traffic: sync_traffic(cfg) });
+} else if (method == 'select_portal') {
+	let cfg = load_config();
+	let client = args.client;
+	let iface = args.iface;
+	if (!is_valid_ipv4(client) || !is_safe_iface(iface)) {
+		reply({ ok: false, error: '请提供有效的本机局域网 IPv4 和目标线路' });
+		exit(0);
+	}
+	let rt = resolve_iface_runtime(iface, '');
+	if (!rt.dev) {
+		reply({ ok: false, error: '未找到目标接口设备' });
+		exit(0);
+	}
+	let r = exec_cmd('ip -4 rule');
+	let m = match(r.raw_out, regexp('iif[ \t]+' + rt.dev + '[ \t]+lookup[ \t]+([1-9][0-9]*)'));
+	if (!m) {
+		reply({ ok: false, error: '未找到该线路的策略路由表' });
+		exit(0);
+	}
+	exec_cmd('ip -4 rule del pref 951');
+	let add = exec_cmd(sprintf('ip -4 rule add pref 951 from %s/32 to %s/32 iif br-lan lookup %s', client, cfg.globals.portal, m[1]));
+	if (add.rc != 0) {
+		reply({ ok: false, error: '添加临时门户路由规则失败' });
+		exit(0);
+	}
+	let expires = time() + 1200;
+	fs.writefile(PORTAL_RULE_FILE, sprintf('%J\n', { client, iface, table: m[1], portal: cfg.globals.portal, expires }));
+	exec_cmd('(sleep 1200; ip -4 rule del pref 951 2>/dev/null; rm -f ' + shell_quote(PORTAL_RULE_FILE) + ') </dev/null >/dev/null 2>&1 &');
+	reply({ ok: true, table: m[1], portal: cfg.globals.portal, expires });
+} else if (method == 'clear_portal') {
+	exec_cmd('ip -4 rule del pref 951');
+	fs.unlink(PORTAL_RULE_FILE);
+	reply({ ok: true });
+} else {
+	reply({ ok: false, error: 'unknown_method' });
+}

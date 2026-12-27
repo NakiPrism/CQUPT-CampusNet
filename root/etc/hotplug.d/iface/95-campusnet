@@ -1,0 +1,11 @@
+#!/bin/sh
+# Event-driven notification for campusnet-ax6000 daemon (avoids constant polling).
+[ -n "$INTERFACE" ] || exit 0
+case "$ACTION" in
+	ifup|ifdown|ifupdate)
+		if [ -f /var/run/campusnet/daemon.pid ]; then
+			printf '%s %s %s\n' "$(date +%s)" "$ACTION" "$INTERFACE" >> /var/run/campusnet/events.queue 2>/dev/null
+			kill -USR1 "$(cat /var/run/campusnet/daemon.pid 2>/dev/null)" 2>/dev/null || true
+		fi
+		;;
+esac

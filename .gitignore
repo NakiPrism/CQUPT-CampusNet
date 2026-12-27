@@ -1,0 +1,9 @@
+*.apk
+*.ipk
+__pycache__/
+*.pyc
+.env*
+tmp*/
+*.log
+*.key
+HANDOFF.md
