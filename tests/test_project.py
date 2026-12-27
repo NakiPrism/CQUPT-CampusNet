@@ -15,10 +15,13 @@ def test_version_consistency():
     common = (ROOT / 'root/usr/lib/campusnet/common.uc').read_text(encoding='utf-8')
     build_txt = (ROOT / 'build.py').read_text(encoding='utf-8')
     pack_v3 = (ROOT / 'tools/pack-v3-on-router.sh').read_text(encoding='utf-8')
+    makefile = (ROOT / 'Makefile').read_text(encoding='utf-8')
     assert f"const VERSION = '{EXPECTED_VERSION}';" in common
     assert f"PKG_VERSION = '{EXPECTED_PKGVER}'" in build_txt
     assert f'VER={EXPECTED_PKGVER}' in pack_v3
     assert f'luci-app-campusnet-ax6000-{EXPECTED_PKGVER}-v3.apk' in pack_v3
+    assert f'PKG_VERSION:={EXPECTED_VERSION}' in makefile
+    assert 'PKG_RELEASE:=1' in makefile
 
 
 def test_xor_encoding_matches_capture():
