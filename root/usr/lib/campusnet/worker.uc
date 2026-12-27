@@ -3,7 +3,7 @@
 // Usage: worker.uc <iface> <state_in_json> <result_out_json>
 import * as fs from 'fs';
 import {
-	load_config, parse_json_safe, resolve_iface_runtime, full_account,
+	load_config, parse_json_safe, resolve_iface_runtime, check_v6_health, full_account,
 	try_lock, release_lock, rand_int, exec_cmd, shell_quote, log_msg, atomic_write
 } from '/usr/lib/campusnet/common.uc';
 import { get_secret } from '/usr/lib/campusnet/vault.uc';
@@ -63,6 +63,34 @@ function run_worker() {
 	let chk = check_status(globals, rt.dev);
 	if (chk.state == 'online') {
 		let net = probe_internet(globals, rt.dev, rt.ip);
+		// Self-heal IPv4 default route loss (has IP & portal online, but missing 0.0.0.0/0 route)
+		if (globals.auto_dhcp_recover && !rt.has_v4_route) {
+			st.v4_route_misses = (st.v4_route_misses || 0) + 1;
+			if (st.v4_route_misses >= 2 && (now - (st.last_v4_recover || 0)) >= 180) {
+				st.v4_route_misses = 0;
+				st.last_v4_recover = now;
+				exec_cmd('ubus call network.interface.' + shell_quote(line.iface) + ' renew');
+				log_msg('info', sprintf('[%s] 检测到 IPv4 默认路由丢失，已自动触发 DHCP 续期自愈', line.iface));
+			}
+		} else {
+			st.v4_route_misses = 0;
+		}
+		// Self-heal companion IPv6 RA default route / address loss (wan6 / vwanX_6)
+		if (globals.auto_dhcp_recover && globals.ipv6_multiwan && net.ok) {
+			let v6_iface = (line.iface == globals.base_iface) ? 'wan6' : (line.iface + '_6');
+			let v6 = check_v6_health(v6_iface);
+			if (v6.exists && (!v6.has_addr || !v6.has_default_route)) {
+				st.v6_misses = (st.v6_misses || 0) + 1;
+				if (st.v6_misses >= 2 && (now - (st.last_v6_recover || 0)) >= 180) {
+					st.v6_misses = 0;
+					st.last_v6_recover = now;
+					exec_cmd('ifup ' + shell_quote(v6_iface));
+					log_msg('info', sprintf('[%s] 检测到 IPv6 地址或 RA 默认路由丢失，已自动 ifup 自愈', v6_iface));
+				}
+			} else {
+				st.v6_misses = 0;
+			}
+		}
 		st.online_uid = chk.uid;
 		st.online_terminal = chk.terminal || line.terminal;
 		let expected = lc(full_account(line.account, line.isp));

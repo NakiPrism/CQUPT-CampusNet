@@ -4,7 +4,7 @@ import { cursor } from 'uci';
 import * as ubus from 'ubus';
 import * as rtnl from 'rtnl';
 
-const VERSION = '3.0.0';
+const VERSION = '3.0.1';
 const MWAN3TRACK_DIR = '/var/run/mwan3track';
 const RUN_DIR = '/var/run/campusnet';
 const STATE_FILE = '/var/run/campusnet/state.json';
@@ -419,6 +419,15 @@ function resolve_iface_runtime(iface, fallback_dev) {
 	if (info && type(info['ipv4-address']) == 'array' && length(info['ipv4-address']) > 0) {
 		ip = info['ipv4-address'][0].address || '';
 	}
+	let has_v4_route = false;
+	if (info && type(info.route) == 'array') {
+		for (let r in info.route) {
+			if (r.target == '0.0.0.0' && int(r.mask ?? -1) == 0) {
+				has_v4_route = true;
+				break;
+			}
+		}
+	}
 	let addrs = dev ? rtnl_dev_addrs(dev) : { v4: '', v6: '' };
 	if (!ip && addrs.v4) ip = addrs.v4;
 	if (!ip && dev && is_safe_dev(dev)) {
@@ -438,7 +447,25 @@ function resolve_iface_runtime(iface, fallback_dev) {
 	}
 	let stats = read_net_bytes(dev);
 	let up = !!(info && info.up);
-	return { iface, dev, ip, ipv6: addrs.v6 || '', mac, carrier, up, uptime: info?.uptime || 0, rx_bytes: stats.rx, tx_bytes: stats.tx };
+	return { iface, dev, ip, ipv6: addrs.v6 || '', has_v4_route, mac, carrier, up, uptime: info?.uptime || 0, rx_bytes: stats.rx, tx_bytes: stats.tx };
+}
+
+// Zero-fork ubus check for companion IPv6 interface (wan6 / vwanX_6) address & RA default route health
+function check_v6_health(v6_iface) {
+	if (!is_safe_iface(v6_iface)) return { exists: false, up: false, has_addr: false, has_default_route: false };
+	let info = ubus_iface_info(v6_iface);
+	if (!info) return { exists: false, up: false, has_addr: false, has_default_route: false };
+	let has_addr = type(info['ipv6-address']) == 'array' && length(info['ipv6-address']) > 0;
+	let has_default_route = false;
+	if (type(info.route) == 'array') {
+		for (let r in info.route) {
+			if (r.target == '::' && int(r.mask ?? -1) == 0) {
+				has_default_route = true;
+				break;
+			}
+		}
+	}
+	return { exists: true, up: !!info.up, has_addr, has_default_route };
 }
 
 function discover_base_device(globals) {
@@ -482,5 +509,5 @@ export {
 	normalize_mac_raw, full_account, parse_json_safe, find_slot_conflict,
 	load_config, ubus_iface_info, read_net_bytes, rtnl_ipv4_rules,
 	rtnl_dev_addrs, read_mwan3track_info, list_mwan3_status_fast,
-	resolve_iface_runtime, discover_base_device, log_msg, read_logs
+	resolve_iface_runtime, check_v6_health, discover_base_device, log_msg, read_logs
 };

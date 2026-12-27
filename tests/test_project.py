@@ -1,10 +1,10 @@
-"""Offline verification suite for campusnet-ax6000 v3.0.0."""
+"""Offline verification suite for campusnet-ax6000 v3.0.1."""
 import base64, hashlib, io, json, re, tarfile, zlib
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
-EXPECTED_VERSION = '3.0.0'
-EXPECTED_PKGVER = '3.0.0-r1'
+EXPECTED_VERSION = '3.0.1'
+EXPECTED_PKGVER = '3.0.1-r1'
 
 
 def xor_hex(s, key=0x29):
@@ -167,6 +167,7 @@ def test_non_disruptive_and_nft_semantics():
 
     wk = (ROOT / 'root/usr/lib/campusnet/worker.uc').read_text(encoding='utf-8')
     assert 'scheduled_at' in wk and 'auto_dhcp_recover' in wk and 'rtt_ms' in wk
+    assert 'v4_route_misses' in wk and 'check_v6_health' in wk and 'v6_misses' in wk
 
 
 def test_json_configs_valid():
