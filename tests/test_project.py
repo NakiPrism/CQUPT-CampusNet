@@ -152,7 +152,7 @@ def test_non_disruptive_and_nft_semantics():
     assert 'worker.uc' in dm and 'run_batch_parallel' in dm
     assert 'function mwan_online_sig(mwan)' in dm
     assert 'if (sig != last_mwan_sig)' in dm
-    assert 'traffic_state = sync_traffic(cur_cfg);' in dm
+    assert 'traffic_state = sync_traffic(cur_cfg, line_states);' in dm
 
     # Common native Netlink (rtnl) + tmpfs mwan3track quality reader
     cm = (ROOT / 'root/usr/lib/campusnet/common.uc').read_text(encoding='utf-8')
@@ -279,18 +279,25 @@ def test_ipv6_track_targets_reachable_defaults():
     assert "ctx.set('mwan3', v6_iface, 'track_ip', [ '2400:3200::1', 'www.baidu.com' ]);" in net
 
 
-def test_parent_counter_normalization():
+def test_dynamic_weight_and_parent_counter_normalization():
+    tr = (ROOT / 'root/usr/lib/campusnet/traffic.uc').read_text(encoding='utf-8')
+    assert 'function compute_dynamic_weight(' in tr
+    assert 'function apply_dynamic_weights(' in tr
+    assert 'read_mwan3track_info' in tr
+    assert 'dynamic_weight_cooldown' in tr
+    assert 'compute_dynamic_weight, apply_dynamic_weights,' in tr.split('export {')[1]
+
     dm = (ROOT / 'root/usr/lib/campusnet/daemon.uc').read_text(encoding='utf-8')
     assert 'function normalize_parent_counters(cur_cfg)' in dm
     assert 'st.raw_rx_bytes' in dm and 'pst.total_rx_bytes' in dm
-    assert 'sync_traffic(cur_cfg);' in dm
+    assert 'sync_traffic(cur_cfg, line_states)' in dm
 
-    tr = (ROOT / 'root/usr/lib/campusnet/traffic.uc').read_text(encoding='utf-8')
-    assert 'compute_dynamic_weight' not in tr
-    assert 'apply_dynamic_weights' not in tr
+    cm = (ROOT / 'root/usr/lib/campusnet/common.uc').read_text(encoding='utf-8')
+    assert 'dynamic_weight: g.dynamic_weight == \'1\',' in cm
+    assert 'dynamic_weight_cooldown:' in cm
 
     uci_cfg = (ROOT / 'root/etc/config/campusnet').read_text(encoding='utf-8')
-    assert 'dynamic_weight' not in uci_cfg
+    assert "option dynamic_weight '0'" in uci_cfg
 
 
 if __name__ == '__main__':
@@ -307,7 +314,7 @@ if __name__ == '__main__':
         test_apk_package_structure,
         test_logging_lock_and_cake_drift_hardening,
         test_ipv6_track_targets_reachable_defaults,
-        test_parent_counter_normalization,
+        test_dynamic_weight_and_parent_counter_normalization,
     ):
         fn()
         print('PASS', fn.__name__)

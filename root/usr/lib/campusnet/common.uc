@@ -299,6 +299,8 @@ function load_config() {
 		probe_url: g.probe_url || 'http://connect.rom.miui.com/generate_204',
 		traffic_enabled: g.traffic_enabled == '1',
 		balance_mode: g.balance_mode || 'mwan3_native',
+		dynamic_weight: g.dynamic_weight == '1',
+		dynamic_weight_cooldown: int(g.dynamic_weight_cooldown || 180),
 		cake_enabled: g.cake_enabled != '0',
 		cake_diffserv: index([ 'diffserv4', 'besteffort', 'diffserv3' ], g.cake_diffserv) >= 0 ? g.cake_diffserv : 'diffserv4',
 		cake_rtt: index([ '30ms', '50ms', '100ms' ], g.cake_rtt) >= 0 ? g.cake_rtt : '30ms',

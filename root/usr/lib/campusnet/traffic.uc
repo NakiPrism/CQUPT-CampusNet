@@ -7,7 +7,7 @@ import * as fs from 'fs';
 import { cursor } from 'uci';
 import {
 	to_str, exec_cmd, shell_quote, parse_json_safe, is_safe_dev,
-	rtnl_ipv4_rules, list_mwan3_status_fast,
+	rtnl_ipv4_rules, list_mwan3_status_fast, read_mwan3track_info,
 	resolve_iface_runtime, discover_base_device, ensure_dir, log_msg
 } from './common.uc';
 
@@ -16,6 +16,8 @@ const IFB_PREFIX = 'cnq';
 const IFB_STATE = '/var/run/campusnet/ifb';
 const NFT_SIG_FILE = '/var/run/campusnet/nft.sig';
 let last_sync_log = '';
+let last_dyn_sig = '';
+let last_dyn_apply = 0;
 
 function check_flow_offloading() {
 	let ctx = cursor();
@@ -308,7 +310,83 @@ function note_sync_log(key, msg) {
 	log_msg('info', msg);
 }
 
-function sync_traffic(cfg) {
+function compute_dynamic_weight(base_weight, latency_ms, loss_pct) {
+	let base = int(base_weight || 1);
+	if (base < 1) base = 1;
+	let lat = int(latency_ms || 0);
+	let loss = int(loss_pct || 0);
+	let factor = 4;
+	if (loss >= 20 || lat >= 300) {
+		factor = 1;
+	} else if (loss >= 5 || lat >= 150) {
+		factor = 2;
+	} else if (loss >= 1 || lat >= 80) {
+		factor = 3;
+	}
+	let w = base * factor;
+	if (w < 1) w = 1;
+	if (w > 20) w = 20;
+	return w;
+}
+
+function apply_dynamic_weights(members, globals, line_states) {
+	let summary = {};
+	if (!globals.dynamic_weight || length(members) == 0) return summary;
+
+	let sig_parts = [];
+	let all_same_factor = true;
+	let first_w = 0;
+	for (let i = 0; i < length(members); i++) {
+		let m = members[i];
+		let trk = read_mwan3track_info(m.iface);
+		let st = line_states ? line_states[m.iface] : null;
+		let lat = trk.latency_ms > 0 ? trk.latency_ms : (st ? int(st.rtt_ms || 0) : 0);
+		let loss = trk.loss_pct || 0;
+		let eff = compute_dynamic_weight(m.weight, lat, loss);
+		m.weight = eff;
+		m.latency_ms = lat;
+		m.loss_pct = loss;
+		summary[m.iface] = { weight: eff, latency_ms: lat, loss_pct: loss };
+		push(sig_parts, sprintf('%s=%d', m.iface, eff));
+		if (i == 0) first_w = eff;
+		else if (eff != first_w) all_same_factor = false;
+	}
+
+	let sig = join(',', sort(sig_parts));
+	let now = time();
+	let cooldown = int(globals.dynamic_weight_cooldown || 180);
+	if (cooldown < 30) cooldown = 30;
+
+	if (globals.balance_mode == 'mwan3_native' && sig != last_dyn_sig && (last_dyn_apply == 0 || (now - last_dyn_apply) >= cooldown)) {
+		let ctx = cursor();
+		let changed = false;
+		let target_map = {};
+		for (let m in members) target_map[m.iface] = m.weight;
+		ctx.foreach('mwan3', 'member', (s) => {
+			if (s.interface && target_map[s.interface] != null) {
+				let want = to_str(target_map[s.interface]);
+				if (to_str(s.weight) != want) {
+					ctx.set('mwan3', s['.name'], 'weight', want);
+					changed = true;
+				}
+			}
+		});
+		if (changed) {
+			ctx.commit('mwan3');
+			exec_cmd('/etc/init.d/mwan3 reload');
+			log_msg('info', sprintf('动态权重已同步至 mwan3: %s', sig));
+		}
+		last_dyn_sig = sig;
+		last_dyn_apply = now;
+	} else if (globals.balance_mode == 'weighted_rr' && sig != last_dyn_sig) {
+		last_dyn_sig = sig;
+		last_dyn_apply = now;
+		log_msg('info', sprintf('动态权重已更新 (weighted_rr): %s%s', sig, all_same_factor ? ' (均衡)' : ''));
+	}
+	return summary;
+}
+
+function sync_traffic(cfg, line_states) {
 	let globals = cfg.globals;
 	let base_dev = discover_base_device(globals);
 	let offload = check_flow_offloading();
@@ -353,6 +431,8 @@ function sync_traffic(cfg) {
 		note_sync_log('waiting', '流控等待: 未发现在线 mwan3 线路');
 		return { phase: 'waiting', active_lines: 0, offload };
 	}
+
+	let dyn_weights = apply_dynamic_weights(members, globals, line_states);
 
 	if (globals.balance_mode == 'weighted_rr') {
 		apply_nft_balance(members);
@@ -400,7 +480,7 @@ function sync_traffic(cfg) {
 		sprintf('active|%d|%s|%s', length(members), globals.balance_mode, globals.cake_enabled ? 'on' : 'off'),
 		sprintf('流控已同步: %d 条在线线路, mode=%s, cake=%s', length(members), globals.balance_mode, globals.cake_enabled ? 'on' : 'off')
 	);
-	return { phase: 'active', active_lines: length(members), mode: globals.balance_mode, cake: globals.cake_enabled, offload };
+	return { phase: 'active', active_lines: length(members), mode: globals.balance_mode, cake: globals.cake_enabled, dynamic_weight: !!globals.dynamic_weight, weights: dyn_weights, offload };
 }
 
 // Returns { by_dev: { dev -> stats }, down_by_iface: { iface -> stats } }
@@ -436,5 +516,6 @@ function get_cake_stats() {
 
 export {
 	detect_mwan3_table, check_flow_offloading, parse_mwan3_policy_json, parse_mwan3_policy_text,
+	compute_dynamic_weight, apply_dynamic_weights,
 	build_weighted_nft, clear_nft, reset_cake, reset_all, sync_traffic, get_cake_stats
 };
