@@ -192,7 +192,7 @@ function run_cycle(cur_cfg, target_ifaces) {
 	}
 
 	try {
-		traffic_state = sync_traffic(cur_cfg, line_states);
+		traffic_state = sync_traffic(cur_cfg);
 		last_mwan_sig = mwan_online_sig(mwan);
 	} catch (e) {
 		traffic_state = { phase: 'error', error: to_str(e), offload: check_flow_offloading() };
@@ -236,7 +236,7 @@ function sample_rates_only(cur_cfg) {
 	if (sig != last_mwan_sig) {
 		last_mwan_sig = sig;
 		try {
-			traffic_state = sync_traffic(cur_cfg, line_states);
+			traffic_state = sync_traffic(cur_cfg);
 			log_msg('info', sprintf('检测到 mwan3 在线线路变化 (%s)，已即时同步流控', sig || 'none'));
 		} catch (e) {
 			traffic_state = { phase: 'error', error: to_str(e), offload: check_flow_offloading() };
