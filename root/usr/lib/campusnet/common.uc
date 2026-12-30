@@ -4,7 +4,7 @@ import { cursor } from 'uci';
 import * as ubus from 'ubus';
 import * as rtnl from 'rtnl';
 
-const VERSION = '3.0.1';
+const VERSION = '3.0.2';
 const MWAN3TRACK_DIR = '/var/run/mwan3track';
 const RUN_DIR = '/var/run/campusnet';
 const STATE_FILE = '/var/run/campusnet/state.json';
@@ -14,6 +14,7 @@ const EVENTS_FILE = '/var/run/campusnet/events.queue';
 const PRIVATE_DIR = '/etc/campusnet';
 const SECRET_DIR = '/etc/campusnet/secrets';
 const XOR_KEY = 0x29;
+const LOCK_STALE_SEC = 180;
 
 const B64_CHARS = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/';
 const HEX_CHARS = '0123456789abcdef';
@@ -80,21 +81,46 @@ function atomic_write(path, content, mode) {
 	fs.rename(tmp, path);
 }
 
-// Per-interface non-blocking lock directory (POSIX atomic mkdir, safe across ucode processes)
+// Per-interface non-blocking lock directory (POSIX atomic mkdir, safe across ucode processes).
+// The owner PID is recorded for liveness checks and `hb` is refreshed by long-running
+// workers, so a slow portal call can never let a second worker take over the same line.
 function try_lock(name) {
 	ensure_dir(RUN_DIR, 0o700);
 	let dir = sprintf('%s/lock.%s', RUN_DIR, name);
 	let st = fs.stat(dir);
-	// Clear stale locks older than 45 seconds (e.g. after crash/power loss)
-	if (st && (time() - (st.mtime || 0)) > 45) {
+	if (st) {
+		let newest = st.mtime || 0;
+		let hb = fs.stat(dir + '/hb');
+		if (hb && (hb.mtime || 0) > newest) newest = hb.mtime;
+		let pid_raw = trim(fs.readfile(dir + '/pid') || '');
+		let has_pid = !!match(pid_raw, /^[0-9]+$/);
+		let owner_dead = has_pid && !fs.stat('/proc/' + pid_raw);
+		if (!owner_dead && (time() - newest) <= LOCK_STALE_SEC) return null;
+		fs.unlink(dir + '/hb');
+		fs.unlink(dir + '/pid');
 		fs.rmdir(dir);
 	}
-	if (fs.mkdir(dir, 0o700)) return dir;
+	if (fs.mkdir(dir, 0o700)) {
+		fs.writefile(dir + '/pid', sprintf('%d\n', self_pid()));
+		fs.writefile(dir + '/hb', sprintf('%d\n', time()));
+		return dir;
+	}
 	return null;
 }
 
+// Refresh the heartbeat while a worker is busy with slow network I/O.
+function touch_lock(lock_dir) {
+	if (!lock_dir) return;
+	let raw = trim(fs.readfile(lock_dir + '/pid') || '');
+	if (raw != to_str(self_pid())) return;
+	fs.writefile(lock_dir + '/hb', sprintf('%d\n', time()));
+}
+
 function release_lock(lock_dir) {
-	if (lock_dir) fs.rmdir(lock_dir);
+	if (!lock_dir) return;
+	fs.unlink(lock_dir + '/hb');
+	fs.unlink(lock_dir + '/pid');
+	fs.rmdir(lock_dir);
 }
 
 function b64_encode(str) {
@@ -273,6 +299,8 @@ function load_config() {
 		probe_url: g.probe_url || 'http://connect.rom.miui.com/generate_204',
 		traffic_enabled: g.traffic_enabled == '1',
 		balance_mode: g.balance_mode || 'mwan3_native',
+		dynamic_weight: g.dynamic_weight == '1',
+		dynamic_weight_cooldown: int(g.dynamic_weight_cooldown || 180),
 		cake_enabled: g.cake_enabled != '0',
 		cake_diffserv: index([ 'diffserv4', 'besteffort', 'diffserv3' ], g.cake_diffserv) >= 0 ? g.cake_diffserv : 'diffserv4',
 		cake_rtt: index([ '30ms', '50ms', '100ms' ], g.cake_rtt) >= 0 ? g.cake_rtt : '30ms',
@@ -501,9 +529,9 @@ function read_logs(max_lines) {
 
 export {
 	VERSION, MWAN3TRACK_DIR, RUN_DIR, STATE_FILE, LOG_FILE, PID_FILE, EVENTS_FILE,
-	PRIVATE_DIR, SECRET_DIR, XOR_KEY,
+	PRIVATE_DIR, SECRET_DIR, XOR_KEY, LOCK_STALE_SEC,
 	to_str, rand_int, self_pid, shell_quote, ensure_dir, exec_cmd,
-	atomic_write, try_lock, release_lock, b64_encode, b64_decode,
+	atomic_write, try_lock, touch_lock, release_lock, b64_encode, b64_decode,
 	xor_hex_encode, xor_hex_decode, urlencode, is_valid_ipv4,
 	is_safe_iface, is_safe_dev, is_valid_mac, normalize_mac_colon,
 	normalize_mac_raw, full_account, parse_json_safe, find_slot_conflict,

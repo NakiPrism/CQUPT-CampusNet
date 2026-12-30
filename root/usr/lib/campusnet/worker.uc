@@ -4,7 +4,7 @@
 import * as fs from 'fs';
 import {
 	load_config, parse_json_safe, resolve_iface_runtime, check_v6_health, full_account,
-	try_lock, release_lock, rand_int, exec_cmd, shell_quote, log_msg, atomic_write
+	try_lock, touch_lock, release_lock, rand_int, exec_cmd, shell_quote, log_msg, atomic_write
 } from '/usr/lib/campusnet/common.uc';
 import { get_secret } from '/usr/lib/campusnet/vault.uc';
 import { check_status, probe_internet, login } from '/usr/lib/campusnet/portal.uc';
@@ -26,6 +26,7 @@ if (!lk) exit(0);
 
 function run_worker() {
 	let now = time();
+	touch_lock(lk);
 	st.last_check = now;
 	let rt = resolve_iface_runtime(line.iface, line.device);
 	st.dev = rt.dev;
@@ -60,6 +61,7 @@ function run_worker() {
 	}
 	st.dhcp_misses = 0;
 
+	touch_lock(lk);
 	let chk = check_status(globals, rt.dev);
 	if (chk.state == 'online') {
 		let net = probe_internet(globals, rt.dev, rt.ip);
@@ -169,6 +171,7 @@ function run_worker() {
 	}
 	st.scheduled_at = 0;
 
+	touch_lock(lk);
 	let res = login(globals, line, rt, secret);
 	// Optional auto-kick via Self-Service when slot is occupied (180s cooldown prevents loop!)
 	if (res.code != 'ok' && res.code != 'already_online' && globals.auto_kick_conflict &&
@@ -179,6 +182,7 @@ function run_worker() {
 			st.last_kick = now;
 			log_msg('info', sprintf('[%s] 已自动踢出 %d 个冲突旧会话，2 秒后重登', line.iface, length(kr.kicked)));
 			sleep(2000);
+			touch_lock(lk);
 			res = login(globals, line, rt, secret);
 		}
 	}

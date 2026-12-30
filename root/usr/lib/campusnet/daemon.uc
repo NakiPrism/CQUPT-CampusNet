@@ -8,7 +8,7 @@ import * as uloop from 'uloop';
 import {
 	VERSION, RUN_DIR, STATE_FILE, PID_FILE, EVENTS_FILE, to_str, self_pid,
 	ensure_dir, atomic_write, load_config, parse_json_safe, resolve_iface_runtime,
-	shell_quote, log_msg
+	discover_base_device, shell_quote, log_msg
 } from './common.uc';
 import { sync_traffic, reset_all, check_flow_offloading } from './traffic.uc';
 import { list_mwan3_status } from './network.uc';
@@ -78,6 +78,40 @@ function update_rates(iface, rx, tx, st) {
 	rate_samples[iface] = { ts: now, rx: st.rx_bytes, tx: st.tx_bytes };
 }
 
+// Subtract MACVLAN child traffic from the parent physical NIC counter (e.g. `wan` on `eth1`)
+// so per-line stats reflect true net traffic instead of summing every child line into `wan1`.
+function normalize_parent_counters(cur_cfg) {
+	let base_dev = discover_base_device(cur_cfg.globals);
+	if (!base_dev) return;
+	let parent_iface = null;
+	let child_rx = 0;
+	let child_tx = 0;
+	let child_count = 0;
+	for (let line in cur_cfg.lines) {
+		let st = line_states[line.iface];
+		if (!st || !st.dev) continue;
+		if (st.raw_rx_bytes == null) st.raw_rx_bytes = st.rx_bytes || 0;
+		if (st.raw_tx_bytes == null) st.raw_tx_bytes = st.tx_bytes || 0;
+		if (st.dev == base_dev) {
+			parent_iface = line.iface;
+		} else {
+			child_rx += st.raw_rx_bytes;
+			child_tx += st.raw_tx_bytes;
+			child_count++;
+		}
+	}
+	if (parent_iface && child_count > 0) {
+		let pst = line_states[parent_iface];
+		let net_rx = pst.raw_rx_bytes - child_rx;
+		let net_tx = pst.raw_tx_bytes - child_tx;
+		if (net_rx < 0) net_rx = 0;
+		if (net_tx < 0) net_tx = 0;
+		pst.total_rx_bytes = pst.raw_rx_bytes;
+		pst.total_tx_bytes = pst.raw_tx_bytes;
+		update_rates(parent_iface, net_rx, net_tx, pst);
+	}
+}
+
 function save_snapshot() {
 	ensure_dir(RUN_DIR, 0o700);
 	atomic_write(STATE_FILE, sprintf('%J\n', {
@@ -128,6 +162,8 @@ function run_batch_parallel(cur_cfg, batch) {
 		if (updated) {
 			let st = get_state(h.iface);
 			for (let k in keys(updated)) st[k] = updated[k];
+			st.raw_rx_bytes = st.rx_bytes || 0;
+			st.raw_tx_bytes = st.tx_bytes || 0;
 			update_rates(h.iface, st.rx_bytes, st.tx_bytes, st);
 		}
 	}
@@ -151,11 +187,12 @@ function run_cycle(cur_cfg, target_ifaces) {
 	for (let i = 0; i < length(queue); i += cap) {
 		if (!running) break;
 		run_batch_parallel(cur_cfg, slice(queue, i, i + cap));
+		normalize_parent_counters(cur_cfg);
 		save_snapshot();
 	}
 
 	try {
-		traffic_state = sync_traffic(cur_cfg);
+		traffic_state = sync_traffic(cur_cfg, line_states);
 		last_mwan_sig = mwan_online_sig(mwan);
 	} catch (e) {
 		traffic_state = { phase: 'error', error: to_str(e), offload: check_flow_offloading() };
@@ -189,14 +226,17 @@ function sample_rates_only(cur_cfg) {
 		}
 		let rt = resolve_iface_runtime(line.iface, line.device);
 		if (rt.dev) {
+			st.raw_rx_bytes = rt.rx_bytes || 0;
+			st.raw_tx_bytes = rt.tx_bytes || 0;
 			update_rates(line.iface, rt.rx_bytes, rt.tx_bytes, st);
 			changed = true;
 		}
 	}
+	if (changed) normalize_parent_counters(cur_cfg);
 	if (sig != last_mwan_sig) {
 		last_mwan_sig = sig;
 		try {
-			traffic_state = sync_traffic(cur_cfg);
+			traffic_state = sync_traffic(cur_cfg, line_states);
 			log_msg('info', sprintf('检测到 mwan3 在线线路变化 (%s)，已即时同步流控', sig || 'none'));
 		} catch (e) {
 			traffic_state = { phase: 'error', error: to_str(e), offload: check_flow_offloading() };

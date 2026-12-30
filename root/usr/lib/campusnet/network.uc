@@ -280,7 +280,9 @@ function add_virtual_line(globals, opts) {
 			ctx.set('mwan3', v6_iface, 'enabled', '1');
 			ctx.set('mwan3', v6_iface, 'family', 'ipv6');
 			ctx.set('mwan3', v6_iface, 'track_method', 'ping');
-			ctx.set('mwan3', v6_iface, 'track_ip', [ '2400:3200::1', '2402:4e00::' ]);
+			// `2402:4e00::` is unreachable from the campus IPv6 network (100% loss); use the
+			// IPv6-reachable baidu target (0% loss on every line) as the second probe instead.
+			ctx.set('mwan3', v6_iface, 'track_ip', [ '2400:3200::1', 'www.baidu.com' ]);
 			ctx.set('mwan3', v6_iface, 'reliability', '1');
 			ctx.set('mwan3', v6_iface, 'count', '2');
 			ctx.set('mwan3', v6_iface, 'size', '56');

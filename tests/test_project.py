@@ -1,10 +1,10 @@
-"""Offline verification suite for campusnet-ax6000 v3.0.1."""
+"""Offline verification suite for campusnet-ax6000 v3.0.2."""
 import base64, hashlib, io, json, re, tarfile, zlib
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
-EXPECTED_VERSION = '3.0.1'
-EXPECTED_PKGVER = '3.0.1-r1'
+EXPECTED_VERSION = '3.0.2'
+EXPECTED_PKGVER = '3.0.2-r1'
 
 
 def xor_hex(s, key=0x29):
@@ -152,7 +152,7 @@ def test_non_disruptive_and_nft_semantics():
     assert 'worker.uc' in dm and 'run_batch_parallel' in dm
     assert 'function mwan_online_sig(mwan)' in dm
     assert 'if (sig != last_mwan_sig)' in dm
-    assert 'traffic_state = sync_traffic(cur_cfg);' in dm
+    assert 'traffic_state = sync_traffic(cur_cfg, line_states);' in dm
 
     # Common native Netlink (rtnl) + tmpfs mwan3track quality reader
     cm = (ROOT / 'root/usr/lib/campusnet/common.uc').read_text(encoding='utf-8')
@@ -243,6 +243,63 @@ def test_apk_package_structure():
         assert dt.getmember('etc/config/campusnet').mode == 0o600
 
 
+def test_logging_lock_and_cake_drift_hardening():
+    tr = (ROOT / 'root/usr/lib/campusnet/traffic.uc').read_text(encoding='utf-8')
+    # Flow-control sync must log only on effective state transitions, never once per tick.
+    assert "log_msg('debug'" not in tr
+    assert 'let last_sync_log' in tr
+    assert 'function note_sync_log(key, msg)' in tr
+    assert 'if (key == last_sync_log) return;' in tr
+    assert "sprintf('active|%d|%s|%s'" in tr
+    # CAKE signature fast-path must verify the real qdiscs before skipping re-apply.
+    assert "tc qdisc show dev ' + shell_quote(ifb)" in tr
+    assert "tc qdisc show dev ' + shell_quote(dev)" in tr
+    assert 'match(q.out, /qdisc cake /)' in tr
+    assert 'if (q_ok) return;' in tr
+
+    cm = (ROOT / 'root/usr/lib/campusnet/common.uc').read_text(encoding='utf-8')
+    # Lock: 180s heartbeat-based staleness + owner PID liveness check.
+    assert 'const LOCK_STALE_SEC = 180;' in cm
+    assert "fs.writefile(dir + '/pid', sprintf('%d\\n', self_pid()));" in cm
+    assert "let owner_dead = has_pid && !fs.stat('/proc/' + pid_raw);" in cm
+    assert 'function touch_lock(lock_dir)' in cm
+    assert "fs.writefile(lock_dir + '/hb', sprintf('%d\\n', time()));" in cm
+    assert 'touch_lock,' in cm.split('export {')[1]
+    assert "45" not in cm.split('function try_lock')[1].split('function touch_lock')[0]
+
+    wk = (ROOT / 'root/usr/lib/campusnet/worker.uc').read_text(encoding='utf-8')
+    assert 'try_lock, touch_lock, release_lock' in wk
+    assert wk.count('touch_lock(lk);') >= 4
+
+
+def test_ipv6_track_targets_reachable_defaults():
+    net = (ROOT / 'root/usr/lib/campusnet/network.uc').read_text(encoding='utf-8')
+    # Dead DNSPod v6 anycast target (100% loss on campus IPv6) must no longer be generated.
+    assert not any('2402:4e00::' in ln and 'track_ip' in ln for ln in net.splitlines())
+    assert "ctx.set('mwan3', v6_iface, 'track_ip', [ '2400:3200::1', 'www.baidu.com' ]);" in net
+
+
+def test_dynamic_weight_and_parent_counter_normalization():
+    tr = (ROOT / 'root/usr/lib/campusnet/traffic.uc').read_text(encoding='utf-8')
+    assert 'function compute_dynamic_weight(' in tr
+    assert 'function apply_dynamic_weights(' in tr
+    assert 'read_mwan3track_info' in tr
+    assert 'dynamic_weight_cooldown' in tr
+    assert 'compute_dynamic_weight, apply_dynamic_weights,' in tr.split('export {')[1]
+
+    dm = (ROOT / 'root/usr/lib/campusnet/daemon.uc').read_text(encoding='utf-8')
+    assert 'function normalize_parent_counters(cur_cfg)' in dm
+    assert 'st.raw_rx_bytes' in dm and 'pst.total_rx_bytes' in dm
+    assert 'sync_traffic(cur_cfg, line_states)' in dm
+
+    cm = (ROOT / 'root/usr/lib/campusnet/common.uc').read_text(encoding='utf-8')
+    assert 'dynamic_weight: g.dynamic_weight == \'1\',' in cm
+    assert 'dynamic_weight_cooldown:' in cm
+
+    uci_cfg = (ROOT / 'root/etc/config/campusnet').read_text(encoding='utf-8')
+    assert "option dynamic_weight '0'" in uci_cfg
+
+
 if __name__ == '__main__':
     for fn in (
         test_version_consistency,
@@ -255,6 +312,9 @@ if __name__ == '__main__':
         test_json_configs_valid,
         test_no_plaintext_password_reveal,
         test_apk_package_structure,
+        test_logging_lock_and_cake_drift_hardening,
+        test_ipv6_track_targets_reachable_defaults,
+        test_dynamic_weight_and_parent_counter_normalization,
     ):
         fn()
         print('PASS', fn.__name__)
