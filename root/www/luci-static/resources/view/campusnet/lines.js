@@ -36,7 +36,7 @@ function secretError(value) {
 function macError(value, ctx) {
 	if (!ctx.macEditable) return '';
 	var v = String(value == null ? '' : value).trim();
-	if (!v) return ctx.isNew ? '' : 'MAC 地址不能为空（如需更换请填写新的 MAC 地址）';
+	if (!v) return (ctx.isNew || !ctx.origMac) ? '' : 'MAC 地址不能为空（如需更换请填写新的 MAC 地址）';
 	return MAC_RE.test(v) ? '' : 'MAC 地址格式无效';
 }
 
@@ -77,7 +77,7 @@ return view.extend({
 		var self = this;
 		var sys = (!isNew && this.data) ? (this.data.sys_ifaces || []).filter(function (s) { return s.iface === line.iface; })[0] : null;
 		// Only plugin-created MACVLAN lines can have their MAC changed here.
-		var ctx = { isNew: isNew, macEditable: isNew || !!(sys && sys.managed) };
+		var ctx = { isNew: isNew, macEditable: isNew || !!(sys && sys.managed), origMac: line ? (line.mac || '') : '' };
 
 		var owner = cn.makeInput('text', line ? (line.owner || '') : '', '如：本人 / 张三 / 室友A');
 		var acc = cn.makeInput('text', line ? (line.account || '') : '', '校园网学号/账号');

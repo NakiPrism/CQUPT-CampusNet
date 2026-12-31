@@ -257,8 +257,11 @@ return view.extend({
 										E('button', {
 											class: 'btn cbi-button-action',
 											click: function () {
-												if (navigator.clipboard) navigator.clipboard.writeText(txt);
-												cn.notify('已复制脱敏诊断报告到剪贴板');
+												cn.copyText(txt).then(function () {
+													cn.notify('已复制脱敏诊断报告到剪贴板');
+												}, function () {
+													cn.notify('自动复制失败，请手动选中上方 JSON 复制', 'warning');
+												});
 											}
 										}, '复制 JSON'),
 										' ',

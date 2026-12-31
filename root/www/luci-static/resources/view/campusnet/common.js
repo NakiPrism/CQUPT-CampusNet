@@ -230,6 +230,29 @@ function makeInput(type, val, placeholder) {
 	return E('input', { type: type, class: 'cbi-input-text', value: val ?? '', placeholder: placeholder || '' });
 }
 
+function copyText(text) {
+	if (navigator.clipboard && window.isSecureContext) {
+		return navigator.clipboard.writeText(text);
+	}
+	return new Promise(function (resolve, reject) {
+		try {
+			var ta = document.createElement('textarea');
+			ta.value = text;
+			ta.setAttribute('readonly', '');
+			ta.style.position = 'fixed';
+			ta.style.opacity = '0';
+			document.body.appendChild(ta);
+			ta.select();
+			var ok = document.execCommand && document.execCommand('copy');
+			document.body.removeChild(ta);
+			if (ok) resolve();
+			else reject(new Error('copy failed'));
+		} catch (e) {
+			reject(e);
+		}
+	});
+}
+
 function makeSelect(options, selected) {
 	return E('select', { class: 'cbi-input-select' }, options.map(function (o) {
 		return E('option', { value: o[0], selected: String(o[0]) === String(selected) ? '' : null }, o[1]);
@@ -252,6 +275,7 @@ return baseclass.extend({
 	intError: intError,
 	fill: fill,
 	setText: setText,
+	copyText: copyText,
 	field: field,
 	makeInput: makeInput,
 	makeSelect: makeSelect

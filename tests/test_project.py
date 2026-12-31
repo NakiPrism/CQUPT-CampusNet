@@ -1,10 +1,10 @@
-"""Offline verification suite for campusnet-ax6000 v3.0.11."""
+"""Offline verification suite for campusnet-ax6000 v3.0.12."""
 import base64, hashlib, io, json, re, tarfile, zlib
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
-EXPECTED_VERSION = '3.0.11'
-EXPECTED_PKGVER = '3.0.11-r1'
+EXPECTED_VERSION = '3.0.12'
+EXPECTED_PKGVER = '3.0.12-r1'
 
 
 def xor_hex(s, key=0x29):
@@ -751,11 +751,14 @@ def test_frontend_overview_incremental():
     assert 'function syncLineRow(row, l)' in ov
     assert 'if (row.sigs[i] === sig) continue;' in ov
     assert 'function syncLines(refs, lines)' in ov
+    assert 'refs.linesEmpty' in ov
     assert "E('td', { class: 'td', colspan: '8' }, '暂无线路')" in ov
     assert 'row.data = l;' in ov
 
-    # button state + graded notifications
+    # button state + graded notifications + immediate local refresh
     assert ov.count('cn.run(') >= 8
+    assert 'function refreshIfOk(r)' in ov
+    assert ov.count('.then(refreshIfOk)') >= 10
     assert 'cn.run(ev.currentTarget, api.login(d.iface)' in ov
     assert 'cn.run(ev.currentTarget, api.clearPortal()' in ov
     assert 'cn.run(ev.currentTarget, api.loginAll()' in ov
@@ -802,7 +805,7 @@ def test_frontend_lines_form_validation():
     assert 'function intError(label, value, lo, hi)' in cm
     assert 'intError: intError' in cm
     assert 'var MAC_RE = /^[0-9A-Fa-f]{2}([:-]?[0-9A-Fa-f]{2}){5}$/;' in lj
-    assert "return ctx.isNew ? '' : 'MAC 地址不能为空（如需更换请填写新的 MAC 地址）';" in lj
+    assert "return (ctx.isNew || !ctx.origMac) ? '' : 'MAC 地址不能为空（如需更换请填写新的 MAC 地址）';" in lj
     assert "return MAC_RE.test(v) ? '' : 'MAC 地址格式无效';" in lj
     assert "cn.intError('MWAN3 权重', values.weight, 1, 100)" in lj
     assert "cn.intError('下行 CAKE 带宽', values.down, 0, 10000)" in lj
@@ -812,7 +815,7 @@ def test_frontend_lines_form_validation():
     assert "el.addEventListener('change', liveValidate)" in lj
 
     # MAC is editable only for plugin-managed MACVLAN lines
-    assert 'var ctx = { isNew: isNew, macEditable: isNew || !!(sys && sys.managed) };' in lj
+    assert "var ctx = { isNew: isNew, macEditable: isNew || !!(sys && sys.managed), origMac: line ? (line.mac || '') : '' };" in lj
     assert 'if (!ctx.macEditable) mac.disabled = true;' in lj
     assert "'该线路使用物理接口，不支持通过本插件修改 MAC'" in lj
     assert "(ctx.macEditable && v.mac !== (line.mac || '')) ? v.mac : null" in lj
@@ -871,6 +874,10 @@ def test_frontend_settings_form():
     assert 'cn.fill(diagBox, diagTable(r.items || []));' in sj
     assert "cn.run(ev.currentTarget, api.diagnose(), { fail: '诊断失败' })" in sj
     assert "cn.run(ev.currentTarget, api.diagBundle(), { fail: '导出失败' })" in sj
+    cm = (view / 'common.js').read_text(encoding='utf-8')
+    assert 'function copyText(text)' in cm and 'copyText: copyText' in cm
+    assert 'cn.copyText(txt).then(' in sj
+    assert '自动复制失败，请手动选中上方 JSON 复制' in sj
 
     # logs: level filter, refresh and line cap
     assert "var LOG_LEVELS = [['all', '全部'], ['warn', '仅警告与错误']];" in sj

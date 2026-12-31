@@ -8,6 +8,14 @@ var api = cn.api;
 // Set in build(); lets module-level handlers refresh the page without a reload.
 var pageRef = null;
 
+function refreshIfOk(r) {
+	if (!cn.isOk(r)) return r;
+	api.status().then(function (fresh) {
+		if (fresh && fresh.ok && pageRef) pageRef.update(fresh);
+	}, function () {});
+	return r;
+}
+
 // ---------- account terminal slots ----------
 function slotPill(icon, label, slot, companionIface) {
 	if (!slot) {
@@ -21,12 +29,7 @@ function slotPill(icon, label, slot, companionIface) {
 					cn.run(ev.currentTarget, api.pairSlot(companionIface), {
 						ok: function (r) { return '已一键配对 ' + label + ' 线路 ' + r.iface + ' (' + r.dev + ')'; },
 						fail: '配对失败'
-					}).then(function (r) {
-						if (!cn.isOk(r)) return;
-						api.status().then(function (fresh) {
-							if (fresh && fresh.ok && pageRef) pageRef.update(fresh);
-						});
-					});
+					}).then(refreshIfOk);
 				}
 			}, '+ 配对' + label));
 		}
@@ -126,7 +129,7 @@ function buildAlerts(data) {
 			E('button', {
 				class: 'btn cbi-button',
 				click: function (ev) {
-					cn.run(ev.currentTarget, api.clearPortal(), { ok: '已恢复默认门户选路', fail: '恢复默认门户选路失败' });
+					cn.run(ev.currentTarget, api.clearPortal(), { ok: '已恢复默认门户选路', fail: '恢复默认门户选路失败' }).then(refreshIfOk);
 				}
 			}, '立即恢复')
 		]));
@@ -153,7 +156,7 @@ function openPortalModal(iface) {
 					return '已生效！现在可直接打开 http://' + r.portal + '/ 操作线路 ' + iface;
 				},
 				fail: '设置失败'
-			});
+			}).then(refreshIfOk);
 		}
 	}, '生效 20 分钟');
 
@@ -183,7 +186,7 @@ function lineButtons(row) {
 			cn.run(ev.currentTarget, api.login(d.iface), {
 				ok: function (r) { return d.iface + ': ' + (r.msg || '已认证'); },
 				fail: '认证失败'
-			});
+			}).then(refreshIfOk);
 		}
 	}, '认证'));
 
@@ -196,7 +199,7 @@ function lineButtons(row) {
 			cn.run(ev.currentTarget, api.kickAndLogin(d.iface), {
 				ok: function (r) { return d.iface + ': ' + (r.msg || '成功'); },
 				fail: '踢旧重登失败'
-			});
+			}).then(refreshIfOk);
 		}
 	}, '踢旧重登'));
 
@@ -208,7 +211,7 @@ function lineButtons(row) {
 				cn.run(ev.currentTarget, api.resumeLine(d.iface), {
 					ok: function (r) { return d.iface + ': ' + (r.msg || '已恢复'); },
 					fail: '恢复失败'
-				});
+				}).then(refreshIfOk);
 			}
 		}, '恢复'));
 	} else {
@@ -221,7 +224,7 @@ function lineButtons(row) {
 				cn.run(ev.currentTarget, api.pauseLine(d.iface, true), {
 					ok: function (r) { return d.iface + ': ' + (r.msg || '已暂停'); },
 					fail: '暂停失败'
-				});
+				}).then(refreshIfOk);
 			}
 		}, '注销并暂停'));
 	}
@@ -234,7 +237,7 @@ function lineButtons(row) {
 			cn.run(ev.currentTarget, api.renewDhcp(d.iface), {
 				ok: function (r) { return d.iface + ': ' + (r.msg || '已续期'); },
 				fail: '续期失败'
-			});
+			}).then(refreshIfOk);
 		}
 	}, 'DHCP'));
 
@@ -334,17 +337,21 @@ function syncLineRow(row, l) {
 }
 
 function syncLines(refs, lines) {
+	if (!lines.length) {
+		if (!refs.linesEmpty) {
+			refs.lineRows = [];
+			refs.linesEmpty = true;
+			cn.fill(refs.linesBody, E('tr', { class: 'tr' }, E('td', { class: 'td', colspan: '8' }, '暂无线路')));
+		}
+		return;
+	}
+	refs.linesEmpty = false;
 	var ids = lines.map(function (l) { return l.iface; });
 	var same = ids.length === refs.lineRows.length && ids.every(function (id, i) { return refs.lineRows[i].iface === id; });
 
 	if (!same) {
 		refs.lineRows = lines.map(function (l) { return newLineRow(l.iface); });
 		cn.fill(refs.linesBody, refs.lineRows.map(function (r) { return r.tr; }));
-	}
-	if (!lines.length) {
-		refs.lineRows = [];
-		cn.fill(refs.linesBody, E('tr', { class: 'tr' }, E('td', { class: 'td', colspan: '8' }, '暂无线路')));
-		return;
 	}
 	for (var i = 0; i < lines.length; i++) syncLineRow(refs.lineRows[i], lines[i]);
 }
@@ -384,6 +391,7 @@ return view.extend({
 			accBody: E('tbody'),
 			linesBody: E('tbody'),
 			lineRows: [],
+			linesEmpty: false,
 			lastSig: '',
 			alertsSig: '',
 			accSig: ''
@@ -420,13 +428,13 @@ return view.extend({
 				E('button', {
 					class: 'btn cbi-button cbi-button-action',
 					click: function (ev) {
-						cn.run(ev.currentTarget, api.loginAll(), { ok: '已触发全线并行检查与认证', fail: '触发失败' });
+						cn.run(ev.currentTarget, api.loginAll(), { ok: '已触发全线并行检查与认证', fail: '触发失败' }).then(refreshIfOk);
 					}
 				}, '全线重检'),
 				E('button', {
 					class: 'btn cbi-button',
 					click: function (ev) {
-						cn.run(ev.currentTarget, api.trafficSync(), { ok: '已同步 nftables / CAKE 规则', fail: '同步失败' });
+						cn.run(ev.currentTarget, api.trafficSync(), { ok: '已同步 nftables / CAKE 规则', fail: '同步失败' }).then(refreshIfOk);
 					}
 				}, '同步流控')
 			])
