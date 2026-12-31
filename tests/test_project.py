@@ -1,10 +1,10 @@
-"""Offline verification suite for campusnet-ax6000 v3.0.2."""
+"""Offline verification suite for campusnet-ax6000 v3.0.3."""
 import base64, hashlib, io, json, re, tarfile, zlib
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
-EXPECTED_VERSION = '3.0.2'
-EXPECTED_PKGVER = '3.0.2-r1'
+EXPECTED_VERSION = '3.0.3'
+EXPECTED_PKGVER = '3.0.3-r1'
 
 
 def xor_hex(s, key=0x29):
