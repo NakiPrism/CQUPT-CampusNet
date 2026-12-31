@@ -8,7 +8,7 @@ import {
 	resolve_iface_runtime, discover_base_device, full_account, find_slot_conflict,
 	rtnl_ipv4_rules, read_mwan3track_info,
 	is_safe_iface, is_valid_ipv4, is_valid_mac, try_lock, release_lock,
-	exec_cmd, shell_quote, read_logs, log_msg
+	atomic_write, exec_cmd, shell_quote, read_logs, log_msg, rand_int
 } from '/usr/lib/campusnet/common.uc';
 import { set_secret, get_secret, has_secret, delete_secret, copy_secret } from '/usr/lib/campusnet/vault.uc';
 import { check_status, login, logout } from '/usr/lib/campusnet/portal.uc';
@@ -20,6 +20,19 @@ import {
 import { detect_mwan3_table, sync_traffic, check_flow_offloading, get_cake_stats } from '/usr/lib/campusnet/traffic.uc';
 
 const PORTAL_RULE_FILE = RUN_DIR + '/portal_select.json';
+const PORTAL_LOCK_NAME = 'portal_select';
+const PORTAL_CLEANUP_BIN = '/usr/lib/campusnet/portal_cleanup.uc';
+
+// Shared with daemon.uc cleanup_expired_portal_rule(). Wait briefly because
+// the daemon only holds this lock for one `ip rule del` call.
+function acquire_portal_lock() {
+	for (let i = 0; i < 20; i++) {
+		let lk = try_lock(PORTAL_LOCK_NAME);
+		if (lk) return lk;
+		sleep(50);
+	}
+	return null;
+}
 
 function notify_daemon(sig) {
 	let pid = trim(fs.readfile(PID_FILE) || '');
@@ -584,6 +597,10 @@ if (method == 'status' || method == 'lines') {
 	release_lock(lk);
 	reply(resp);
 } else if (method == 'logout') {
+	if (!is_safe_iface(args.iface)) {
+		reply({ ok: false, error: '非法接口名' });
+		exit(0);
+	}
 	let cfg = load_config();
 	let lk = try_lock(args.iface);
 	if (!lk) {
@@ -681,11 +698,21 @@ if (method == 'status' || method == 'lines') {
 	ctx.commit('campusnet');
 	let lo_msg = '已暂停自动重连';
 	if (args.do_logout) {
-		let cfg = load_config();
-		let rt = resolve_iface_runtime(args.iface, '');
-		if (rt.dev && rt.ip) {
-			let lo = logout(cfg.globals, rt);
-			lo_msg = lo.ok ? '已注销并暂停自动重连（名额已释放给室友）' : ('已暂停自动重连（注销: ' + lo.msg + '）');
+		let lk = try_lock(args.iface);
+		if (!lk) {
+			lo_msg = '已暂停自动重连（线路正忙，未执行注销）';
+		} else {
+			try {
+				let cfg = load_config();
+				let rt = resolve_iface_runtime(args.iface, '');
+				if (rt.dev && rt.ip) {
+					let lo = logout(cfg.globals, rt);
+					lo_msg = lo.ok ? '已注销并暂停自动重连（名额已释放给室友）' : ('已暂停自动重连（注销: ' + lo.msg + '）');
+				}
+			} catch (e) {
+				lo_msg = '已暂停自动重连（注销异常: ' + to_str(e) + '）';
+			}
+			release_lock(lk);
 		}
 	}
 	log_msg('info', sprintf('[%s] %s', args.iface, lo_msg));
@@ -741,20 +768,53 @@ if (method == 'status' || method == 'lines') {
 		reply({ ok: false, error: '未找到该线路的策略路由表' });
 		exit(0);
 	}
-	exec_cmd('ip -4 rule del pref 951');
-	let add = exec_cmd(sprintf('ip -4 rule add pref 951 from %s/32 to %s/32 iif br-lan lookup %s', client, cfg.globals.portal, tbl));
-	if (add.rc != 0) {
-		reply({ ok: false, error: '添加临时门户路由规则失败' });
+	let lk = acquire_portal_lock();
+	if (!lk) {
+		reply({ ok: false, error: '门户选路正在更新，请稍后重试' });
 		exit(0);
 	}
-	let expires = time() + 1200;
-	fs.writefile(PORTAL_RULE_FILE, sprintf('%J\n', { client, iface, table: tbl, portal: cfg.globals.portal, expires }));
-	exec_cmd('(sleep 1200; ip -4 rule del pref 951 2>/dev/null; rm -f ' + shell_quote(PORTAL_RULE_FILE) + ') </dev/null >/dev/null 2>&1 &');
-	reply({ ok: true, table: tbl, portal: cfg.globals.portal, expires });
+	let resp = null;
+	try {
+		exec_cmd('ip -4 rule del pref 951');
+		let add = exec_cmd(sprintf('ip -4 rule add pref 951 from %s/32 to %s/32 iif br-lan lookup %s', client, cfg.globals.portal, tbl));
+		if (add.rc != 0) {
+			resp = { ok: false, error: '添加临时门户路由规则失败' };
+		} else {
+			let expires = time() + 1200;
+			let token = sprintf('%x%x%x', time(), rand_int(0x7fffffff), rand_int(0x7fffffff));
+			atomic_write(PORTAL_RULE_FILE, sprintf('%J\n', { client, iface, table: tbl, portal: cfg.globals.portal, expires, token }), 0o600);
+			// Independent expiry fallback: still runs even if the daemon is stopped/crashed.
+			try {
+				exec_cmd('(sleep 1200; /usr/bin/ucode ' + shell_quote(PORTAL_CLEANUP_BIN) + ' ' + shell_quote(token) + ') </dev/null >/dev/null 2>&1 &');
+			} catch (e) {}
+			resp = { ok: true, table: tbl, portal: cfg.globals.portal, expires };
+		}
+	} catch (e) {
+		// Never leave an untracked pref 951 rule behind if writing the expiry file failed.
+		try {
+			exec_cmd('ip -4 rule del pref 951');
+			fs.unlink(PORTAL_RULE_FILE);
+		} catch (e2) {}
+		resp = { ok: false, error: '更新临时门户路由规则异常: ' + to_str(e) };
+	}
+	release_lock(lk);
+	reply(resp);
 } else if (method == 'clear_portal') {
-	exec_cmd('ip -4 rule del pref 951');
-	fs.unlink(PORTAL_RULE_FILE);
-	reply({ ok: true });
+	let lk = acquire_portal_lock();
+	if (!lk) {
+		reply({ ok: false, error: '门户选路正在更新，请稍后重试' });
+		exit(0);
+	}
+	let resp = null;
+	try {
+		exec_cmd('ip -4 rule del pref 951');
+		fs.unlink(PORTAL_RULE_FILE);
+		resp = { ok: true };
+	} catch (e) {
+		resp = { ok: false, error: '清理门户选路异常: ' + to_str(e) };
+	}
+	release_lock(lk);
+	reply(resp);
 } else {
 	reply({ ok: false, error: 'unknown_method' });
 }

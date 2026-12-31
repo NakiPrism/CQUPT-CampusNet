@@ -4,7 +4,7 @@ import { cursor } from 'uci';
 import * as ubus from 'ubus';
 import * as rtnl from 'rtnl';
 
-const VERSION = '3.0.6';
+const VERSION = '3.0.7';
 const MWAN3TRACK_DIR = '/var/run/mwan3track';
 const RUN_DIR = '/var/run/campusnet';
 const STATE_FILE = '/var/run/campusnet/state.json';
@@ -45,6 +45,12 @@ function self_pid() {
 
 function shell_quote(s) {
 	return "'" + replace(to_str(s), /'/g, "'\\''") + "'";
+}
+
+function curl_escape(s) {
+	let t = replace(to_str(s), /[\r\n]+/g, ' ');
+	t = replace(t, /\\/g, '\\\\');
+	return replace(t, /"/g, '\\"');
 }
 
 function ensure_dir(path, mode) {
@@ -507,14 +513,24 @@ function log_msg(level, msg) {
 	let d = localtime();
 	let ts = sprintf('%04d-%02d-%02d %02d:%02d:%02d', d.year, d.mon, d.mday, d.hour, d.min, d.sec);
 	let line = sprintf('[%s] [%s] %s\n', ts, uc(level), to_str(msg));
-	let cur = fs.readfile(LOG_FILE) || '';
-	let rows = split(cur, '\n');
-	if (length(rows) > 450) {
-		rows = slice(rows, length(rows) - 350);
-		cur = join('\n', rows);
+	let f = fs.open(LOG_FILE, 'a');
+	if (f) {
+		f.write(line);
+		f.close();
+		fs.chmod(LOG_FILE, 0o600);
+	} else {
+		atomic_write(LOG_FILE, line, 0o600);
+		return;
 	}
-	fs.writefile(LOG_FILE, cur + line);
-	fs.chmod(LOG_FILE, 0o600);
+	let st = fs.stat(LOG_FILE);
+	if (st && (st.size || 0) > 65536) {
+		let cur = fs.readfile(LOG_FILE) || '';
+		let rows = filter(split(cur, '\n'), (l) => length(l) > 0);
+		if (length(rows) > 450) {
+			rows = slice(rows, length(rows) - 350);
+			atomic_write(LOG_FILE, join('\n', rows) + '\n', 0o600);
+		}
+	}
 }
 
 function read_logs(max_lines) {
@@ -528,7 +544,7 @@ function read_logs(max_lines) {
 export {
 	VERSION, MWAN3TRACK_DIR, RUN_DIR, STATE_FILE, LOG_FILE, PID_FILE, EVENTS_FILE,
 	PRIVATE_DIR, SECRET_DIR, XOR_KEY, LOCK_STALE_SEC,
-	to_str, rand_int, self_pid, shell_quote, ensure_dir, exec_cmd,
+	to_str, rand_int, self_pid, shell_quote, curl_escape, ensure_dir, exec_cmd,
 	atomic_write, try_lock, touch_lock, release_lock, b64_encode, b64_decode,
 	xor_hex_encode, xor_hex_decode, urlencode, is_valid_ipv4,
 	is_safe_iface, is_safe_dev, is_valid_mac, normalize_mac_colon,

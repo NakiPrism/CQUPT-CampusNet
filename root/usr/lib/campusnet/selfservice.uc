@@ -6,7 +6,7 @@
 import * as fs from 'fs';
 import {
 	RUN_DIR, to_str, rand_int, self_pid, urlencode, ensure_dir,
-	exec_cmd, shell_quote, parse_json_safe, log_msg
+	exec_cmd, shell_quote, curl_escape, parse_json_safe, log_msg
 } from './common.uc';
 
 function bare_account(account) {
@@ -31,14 +31,14 @@ function curl_self(cookie_file, opts) {
 		'location',
 		'noproxy = "*"',
 		'max-time = ' + to_str(opts.timeout || 10),
-		'cookie = "' + cookie_file + '"',
-		'cookie-jar = "' + cookie_file + '"',
-		'request = "' + (opts.method || 'GET') + '"',
-		'url = "' + replace(opts.url, '"', '\\"') + '"',
+		'cookie = "' + curl_escape(cookie_file) + '"',
+		'cookie-jar = "' + curl_escape(cookie_file) + '"',
+		'request = "' + curl_escape(opts.method || 'GET') + '"',
+		'url = "' + curl_escape(opts.url) + '"',
 	];
-	if (opts.referer) push(lines, 'header = "Referer: ' + opts.referer + '"');
-	if (opts.content_type) push(lines, 'header = "Content-Type: ' + opts.content_type + '"');
-	if (opts.data != null) push(lines, 'data = "' + replace(opts.data, '"', '\\"') + '"');
+	if (opts.referer) push(lines, 'header = "Referer: ' + curl_escape(opts.referer) + '"');
+	if (opts.content_type) push(lines, 'header = "Content-Type: ' + curl_escape(opts.content_type) + '"');
+	if (opts.data != null) push(lines, 'data = "' + curl_escape(opts.data) + '"');
 	return exec_cmd('curl -4 -K -', join('\n', lines) + '\n');
 }
 

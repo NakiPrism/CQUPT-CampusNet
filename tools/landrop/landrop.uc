@@ -416,7 +416,7 @@ function handle_file_stream(sock, req, abs_path, download, safe_download) {
 		extra += sprintf("Content-Disposition: attachment; filename=\"file\"; filename*=UTF-8''%s\r\n", rfc5987_encode(dl_name));
 	}
 	let hdr = sprintf(
-		'HTTP/1.1 %d %s\r\nContent-Type: %s\r\nContent-Length: %d\r\nConnection: close\r\n%s\r\n',
+		'HTTP/1.1 %d %s\r\nContent-Type: %s\r\nContent-Length: %d\r\nConnection: close\r\nX-Content-Type-Options: nosniff\r\n%s\r\n',
 		status_code, status_text, send_mime, content_len, extra
 	);
 	if (!safe_send(sock, hdr)) return;
@@ -437,6 +437,7 @@ function handle_file_stream(sock, req, abs_path, download, safe_download) {
 }
 
 function handle_upload(sock, req) {
+	try { sock.setopt(socket.SOL_SOCKET, socket.SO_RCVTIMEO, 30); } catch (e) {}
 	let target = resolve_safe(req.query.path || '');
 	if (!target) {
 		send_json(sock, 400, { ok: false, error: '非法路径' });
@@ -714,18 +715,25 @@ function handle_request(sock) {
 	send_json(sock, 404, { ok: false, error: 'Not Found' });
 }
 
-function cleanup_stale_parts(max_age_sec) {
-	let entries = fs.lsdir(SHARE_ROOT);
+function cleanup_stale_parts_dir(dir, cutoff, depth) {
+	if (depth > 8) return;
+	let entries = fs.lsdir(dir);
 	if (type(entries) != 'array') return;
-	let cutoff = time() - (max_age_sec || 21600);
 	for (let name in entries) {
-		if (substr(name, 0, 14) != '.landrop_part_') continue;
-		let full = SHARE_ROOT + '/' + name;
+		if (name == '.' || name == '..') continue;
+		let full = dir + '/' + name;
 		let st = fs.lstat(full);
-		if (st && st.type == 'file' && (st.mtime || 0) < cutoff) {
+		if (!st) continue;
+		if (st.type == 'directory') {
+			cleanup_stale_parts_dir(full, cutoff, depth + 1);
+		} else if (st.type == 'file' && substr(name, 0, 14) == '.landrop_part_' && (st.mtime || 0) < cutoff) {
 			fs.unlink(full);
 		}
 	}
+}
+
+function cleanup_stale_parts(max_age_sec) {
+	cleanup_stale_parts_dir(SHARE_ROOT, time() - (max_age_sec || 21600), 0);
 }
 
 ensure_dir(SHARE_ROOT);

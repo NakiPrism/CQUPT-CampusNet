@@ -14,7 +14,7 @@ SCRIPTS=$(mktemp -d)
 trap 'rm -rf "$WORK" "$SCRIPTS"' EXIT
 cp -a "$ROOT/root/." "$WORK/"
 chmod 755 "$WORK/etc/init.d/campusnet" "$WORK/etc/init.d/landrop" "$WORK/etc/hotplug.d/iface/95-campusnet" \
-	"$WORK/usr/lib/campusnet/daemon.uc" "$WORK/usr/lib/campusnet/worker.uc" \
+	"$WORK/usr/lib/campusnet/daemon.uc" "$WORK/usr/lib/campusnet/worker.uc" "$WORK/usr/lib/campusnet/portal_cleanup.uc" \
 	"$WORK/usr/share/landrop/landrop.uc" "$WORK/usr/libexec/rpcd/luci.campusnet"
 chmod 600 "$WORK/etc/config/campusnet"
 

@@ -1,10 +1,10 @@
-"""Offline verification suite for campusnet-ax6000 v3.0.6."""
+"""Offline verification suite for campusnet-ax6000 v3.0.7."""
 import base64, hashlib, io, json, re, tarfile, zlib
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
-EXPECTED_VERSION = '3.0.6'
-EXPECTED_PKGVER = '3.0.6-r1'
+EXPECTED_VERSION = '3.0.7'
+EXPECTED_PKGVER = '3.0.7-r1'
 
 
 def xor_hex(s, key=0x29):
@@ -223,6 +223,7 @@ def test_apk_package_structure():
             'usr/lib/campusnet/vault.uc',
             'usr/lib/campusnet/daemon.uc',
             'usr/lib/campusnet/worker.uc',
+            'usr/lib/campusnet/portal_cleanup.uc',
             'usr/lib/campusnet/portal.uc',
             'usr/lib/campusnet/selfservice.uc',
             'usr/lib/campusnet/traffic.uc',
@@ -241,6 +242,7 @@ def test_apk_package_structure():
             'etc/hotplug.d/iface/95-campusnet',
             'usr/lib/campusnet/daemon.uc',
             'usr/lib/campusnet/worker.uc',
+            'usr/lib/campusnet/portal_cleanup.uc',
             'usr/libexec/rpcd/luci.campusnet',
             'usr/share/landrop/landrop.uc',
         ):
@@ -383,6 +385,61 @@ def test_v306_code_and_packaging_hardening():
     assert '/etc/init.d/landrop restart' in pack_v3 and '/etc/init.d/landrop stop' in pack_v3
 
 
+def test_v307_runtime_and_security_hardening():
+    cm = (ROOT / 'root/usr/lib/campusnet/common.uc').read_text(encoding='utf-8')
+    assert 'function curl_escape(s)' in cm
+    assert "fs.open(LOG_FILE, 'a')" in cm
+    assert 'atomic_write(LOG_FILE,' in cm
+
+    dm = (ROOT / 'root/usr/lib/campusnet/daemon.uc').read_text(encoding='utf-8')
+    assert 'if (!base_dev || st.dev != base_dev)' in dm
+    assert 'if (!base_dev || dev != base_dev)' in dm
+    assert 'let stats = read_net_bytes(dev);' in dm
+    assert 'function cleanup_expired_portal_rule()' in dm
+    assert 'cleanup_expired_portal_rule();' in dm
+    assert "const PORTAL_LOCK_NAME = 'portal_select';" in dm
+    assert 'let lk = try_lock(PORTAL_LOCK_NAME);' in dm
+    assert 'raw = fs.readfile(PORTAL_RULE_FILE);' in dm
+    assert 'release_lock(lk);' in dm
+
+    tr = (ROOT / 'root/usr/lib/campusnet/traffic.uc').read_text(encoding='utf-8')
+    assert 'let rt = (m.dev && m.ip) ? { dev: m.dev, ip: m.ip } : resolve_iface_runtime(m.iface, l?.device);' in tr
+
+    pt = (ROOT / 'root/usr/lib/campusnet/portal.uc').read_text(encoding='utf-8')
+    ss = (ROOT / 'root/usr/lib/campusnet/selfservice.uc').read_text(encoding='utf-8')
+    assert 'curl_escape(opts.url)' in pt and 'curl_escape(opts.data)' in pt
+    assert 'curl_escape(opts.url)' in ss and 'curl_escape(opts.data)' in ss
+
+    rpcd = (ROOT / 'root/usr/libexec/rpcd/luci.campusnet').read_text(encoding='utf-8')
+    # No blind background delete: the only sleeper must call the token-verified helper.
+    assert '(sleep 1200; ip -4 rule del' not in rpcd
+    assert '(sleep 1200; /usr/bin/ucode ' in rpcd
+    assert 'atomic_write(PORTAL_RULE_FILE,' in rpcd
+    assert 'let lk = try_lock(args.iface);' in rpcd
+    assert "const PORTAL_LOCK_NAME = 'portal_select';" in rpcd
+    assert 'function acquire_portal_lock()' in rpcd
+    assert rpcd.count('let lk = acquire_portal_lock();') >= 2
+    assert 'release_lock(lk);' in rpcd
+    assert "const PORTAL_CLEANUP_BIN = '/usr/lib/campusnet/portal_cleanup.uc';" in rpcd
+    assert "let token = sprintf('%x%x%x', time(), rand_int(0x7fffffff), rand_int(0x7fffffff));" in rpcd
+    assert 'sleep 1200; /usr/bin/ucode ' in rpcd
+
+    pc = (ROOT / 'root/usr/lib/campusnet/portal_cleanup.uc').read_text(encoding='utf-8')
+    assert 'function wait_until_expiry()' in pc
+    assert 'lk = try_lock(PORTAL_LOCK_NAME);' in pc
+    assert "s.token == token && s.expires && time() >= s.expires" in pc
+    assert "exec_cmd('ip -4 rule del pref 951');" in pc
+    assert 'release_lock(lk);' in pc
+
+    ov = (ROOT / 'root/www/luci-static/resources/view/campusnet/overview.js').read_text(encoding='utf-8')
+    assert 'if (r && r.ok === false)' in ov
+
+    ld = (ROOT / 'tools/landrop/landrop.uc').read_text(encoding='utf-8')
+    assert 'socket.SO_RCVTIMEO, 30' in ld
+    assert 'function cleanup_stale_parts_dir(dir, cutoff, depth)' in ld
+    assert ld.count('X-Content-Type-Options: nosniff') >= 2
+
+
 if __name__ == '__main__':
     for fn in (
         test_version_consistency,
@@ -400,6 +457,7 @@ if __name__ == '__main__':
         test_parent_counter_normalization,
         test_landrop_package_sync_and_hardening,
         test_v306_code_and_packaging_hardening,
+        test_v307_runtime_and_security_hardening,
     ):
         fn()
         print('PASS', fn.__name__)

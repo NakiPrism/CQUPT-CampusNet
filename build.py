@@ -9,7 +9,7 @@ from pathlib import Path
 import argparse, gzip, hashlib, io, shutil, subprocess, tarfile, tempfile, time, zlib
 
 PKG_NAME = 'luci-app-campusnet-ax6000'
-PKG_VERSION = '3.0.6-r1'
+PKG_VERSION = '3.0.7-r1'
 PKG_DESC = 'Native OpenWrt 25.12 CQUPT dual-stack multi-WAN auth, quota, self-service, uloop/rtnl engine, nftables balancer and CAKE manager'
 PKG_LICENSE = 'MIT'
 PKG_MAINTAINER = 'Local'
@@ -25,6 +25,7 @@ EXEC_PATHS = {
     'etc/hotplug.d/iface/95-campusnet',
     'usr/lib/campusnet/daemon.uc',
     'usr/lib/campusnet/worker.uc',
+    'usr/lib/campusnet/portal_cleanup.uc',
     'usr/share/landrop/landrop.uc',
     'usr/libexec/rpcd/luci.campusnet',
 }

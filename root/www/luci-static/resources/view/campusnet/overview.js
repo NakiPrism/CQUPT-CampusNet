@@ -156,7 +156,13 @@ return view.extend({
 				E('button', {
 					class: 'btn cbi-button',
 					click: function () {
-						callClearPortal().then(function () { ui.addNotification(null, E('p', '已恢复默认门户选路')); });
+						callClearPortal().then(function (r) {
+							if (r && r.ok === false) {
+								ui.addNotification(null, E('p', r.error || '恢复默认门户选路失败'), 'error');
+							} else {
+								ui.addNotification(null, E('p', '已恢复默认门户选路'));
+							}
+						});
 					}
 				}, '立即恢复')
 			]));

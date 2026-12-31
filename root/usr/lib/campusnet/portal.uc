@@ -9,7 +9,8 @@
 import * as fs from 'fs';
 import {
 	to_str, b64_encode, b64_decode, xor_hex_encode, urlencode, full_account,
-	normalize_mac_raw, is_valid_ipv4, is_safe_dev, parse_json_safe, exec_cmd, shell_quote, rand_int
+	normalize_mac_raw, is_valid_ipv4, is_safe_dev, parse_json_safe, exec_cmd,
+	shell_quote, curl_escape, rand_int
 } from './common.uc';
 
 const MWAN3_WRAP_SO = '/lib/mwan3/libwrap_mwan3_sockopt.so.1.0';
@@ -78,14 +79,14 @@ function curl_request(opts) {
 		'show-error',
 		'noproxy = "*"',
 		'max-time = ' + to_str(opts.timeout || 8),
-		'request = "' + (opts.method || 'GET') + '"',
-		'url = "' + replace(opts.url, '"', '\\"') + '"',
+		'request = "' + curl_escape(opts.method || 'GET') + '"',
+		'url = "' + curl_escape(opts.url) + '"',
 	];
-	if (!use_mwan_wrap) push(lines, 'interface = "' + opts.dev + '"');
-	if (opts.referer) push(lines, 'header = "Referer: ' + opts.referer + '"');
-	if (opts.ua) push(lines, 'header = "User-Agent: ' + opts.ua + '"');
-	if (opts.content_type) push(lines, 'header = "Content-Type: ' + opts.content_type + '"');
-	if (opts.data != null) push(lines, 'data = "' + replace(opts.data, '"', '\\"') + '"');
+	if (!use_mwan_wrap) push(lines, 'interface = "' + curl_escape(opts.dev) + '"');
+	if (opts.referer) push(lines, 'header = "Referer: ' + curl_escape(opts.referer) + '"');
+	if (opts.ua) push(lines, 'header = "User-Agent: ' + curl_escape(opts.ua) + '"');
+	if (opts.content_type) push(lines, 'header = "Content-Type: ' + curl_escape(opts.content_type) + '"');
+	if (opts.data != null) push(lines, 'data = "' + curl_escape(opts.data) + '"');
 	if (opts.write_code) {
 		push(lines, 'output = "/dev/null"');
 		push(lines, 'write-out = "%{http_code} %{time_connect}"');

@@ -2,7 +2,7 @@
 
 > 专为 **OpenWrt / ImmortalWrt 25.12** 打造的纯原生校园网多线并发认证、终端额度可视化、自服务管理、加权负载均衡与 CAKE 队列控制套件（适配重庆邮电大学 CQUPT Dr.COM 校园网与京东云百里 AX6000 等设备）。
 
-![Version](https://img.shields.io/badge/version-v3.0.5-blue)
+![Version](https://img.shields.io/badge/version-v3.0.7-blue)
 ![Target](https://img.shields.io/badge/OpenWrt%20%2F%20ImmortalWrt-25.12%20(kernel%206.12)-brightgreen)
 ![Arch](https://img.shields.io/badge/arch-noarch-lightgrey)
 ![Stack](https://img.shields.io/badge/stack-ucode%20%2B%20uloop%20%2B%20rtnl%20%2B%20LuCI%20JS-orange)
@@ -89,7 +89,7 @@ flowchart LR
 campusnet-ax6000/
 ├── build.py                         # 打包脚本（支持原生 apk mkpkg v3 与纯 Python APK v2）
 ├── tests/
-│   └── test_project.py              # 离线验证与契约测试套件（14 项全量校验）
+│   └── test_project.py              # 离线验证与契约测试套件（16 项全量校验）
 ├── tools/
 │   ├── check-ucode.sh               # 路由器端 ucode -c 全量语法校验脚本
 │   ├── pack-v3-on-router.sh         # 路由器/Linux 端打包原生 APK v3 脚本
@@ -109,7 +109,8 @@ campusnet-ax6000/
         │   ├── network.uc           # MACVLAN、fw4 wan 区域与 mwan3 管理
         │   ├── traffic.uc           # inet campusnet 加权均衡 & 上下行 CAKE 队列
         │   ├── worker.uc            # 单线并发探测/认证/自愈执行器
-        │   └── daemon.uc            # 事件驱动并行守护进程
+        │   ├── daemon.uc            # 事件驱动并行守护进程
+        │   └── portal_cleanup.uc    # 临时门户选路 pref 951 规则的独立到期兜底清理器
         ├── libexec/rpcd/luci.campusnet
         ├── share/landrop/           # LanDrop 运行文件（landrop.uc + index.html）
         ├── share/luci/menu.d/luci-app-campusnet.json
@@ -161,12 +162,12 @@ find /etc/init.d/campusnet /etc/hotplug.d/iface/95-campusnet /etc/config/campusn
      /www/luci-static/resources/view/campusnet -type f -exec sed -i 's/\r$//' {} +
 
 chmod 755 /etc/init.d/campusnet /etc/hotplug.d/iface/95-campusnet \
-          /usr/lib/campusnet/daemon.uc /usr/lib/campusnet/worker.uc \
+          /usr/lib/campusnet/daemon.uc /usr/lib/campusnet/worker.uc /usr/lib/campusnet/portal_cleanup.uc \
           /usr/libexec/rpcd/luci.campusnet
 chmod 600 /etc/config/campusnet
 
 # 语法自检（全部输出 OK 即通过）
-for f in /usr/lib/campusnet/daemon.uc /usr/lib/campusnet/worker.uc /usr/libexec/rpcd/luci.campusnet; do
+for f in /usr/lib/campusnet/daemon.uc /usr/lib/campusnet/worker.uc /usr/lib/campusnet/portal_cleanup.uc /usr/libexec/rpcd/luci.campusnet; do
     ucode -c "$f" && echo "OK: $f"
 done
 
@@ -181,7 +182,7 @@ done
 ```sh
 sh tools/pack-v3-on-router.sh
 # 上传到路由器后安装：
-apk add --allow-untrusted /tmp/luci-app-campusnet-ax6000-3.0.5-r1-v3.apk
+apk add --allow-untrusted /tmp/luci-app-campusnet-ax6000-3.0.7-r1-v3.apk
 /etc/init.d/rpcd restart
 /etc/init.d/campusnet enable && /etc/init.d/campusnet restart
 ```

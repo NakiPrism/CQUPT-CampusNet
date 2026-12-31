@@ -397,7 +397,7 @@ function sync_traffic(cfg) {
 		for (let i = 0; i < length(members); i++) {
 			let m = members[i];
 			let l = by_iface[m.iface];
-			let rt = resolve_iface_runtime(m.iface, l?.device);
+			let rt = (m.dev && m.ip) ? { dev: m.dev, ip: m.ip } : resolve_iface_runtime(m.iface, l?.device);
 			if (!rt.dev || !rt.ip) continue;
 			let down = l ? l.down_mbit : globals.default_down_mbit;
 			let up = l ? l.up_mbit : globals.default_up_mbit;

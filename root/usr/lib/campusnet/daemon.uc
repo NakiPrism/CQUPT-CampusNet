@@ -8,13 +8,16 @@ import * as uloop from 'uloop';
 import {
 	VERSION, RUN_DIR, STATE_FILE, PID_FILE, EVENTS_FILE, to_str, self_pid,
 	ensure_dir, atomic_write, load_config, parse_json_safe, resolve_iface_runtime,
-	discover_base_device, shell_quote, log_msg
+	read_net_bytes, discover_base_device, exec_cmd, shell_quote, log_msg,
+	try_lock, release_lock
 } from './common.uc';
 import { sync_traffic, reset_all, check_flow_offloading } from './traffic.uc';
 import { list_mwan3_status } from './network.uc';
 
 const WORKER_BIN = '/usr/lib/campusnet/worker.uc';
 const WORKER_DIR = RUN_DIR + '/workers';
+const PORTAL_RULE_FILE = RUN_DIR + '/portal_select.json';
+const PORTAL_LOCK_NAME = 'portal_select';
 
 let running = true;
 let dirty_events = false;
@@ -100,15 +103,19 @@ function normalize_parent_counters(cur_cfg) {
 			child_count++;
 		}
 	}
-	if (parent_iface && child_count > 0) {
+	if (parent_iface) {
 		let pst = line_states[parent_iface];
-		let net_rx = pst.raw_rx_bytes - child_rx;
-		let net_tx = pst.raw_tx_bytes - child_tx;
-		if (net_rx < 0) net_rx = 0;
-		if (net_tx < 0) net_tx = 0;
-		pst.total_rx_bytes = pst.raw_rx_bytes;
-		pst.total_tx_bytes = pst.raw_tx_bytes;
-		update_rates(parent_iface, net_rx, net_tx, pst);
+		if (child_count > 0) {
+			let net_rx = pst.raw_rx_bytes - child_rx;
+			let net_tx = pst.raw_tx_bytes - child_tx;
+			if (net_rx < 0) net_rx = 0;
+			if (net_tx < 0) net_tx = 0;
+			pst.total_rx_bytes = pst.raw_rx_bytes;
+			pst.total_tx_bytes = pst.raw_tx_bytes;
+			update_rates(parent_iface, net_rx, net_tx, pst);
+		} else {
+			update_rates(parent_iface, pst.raw_rx_bytes, pst.raw_tx_bytes, pst);
+		}
 	}
 }
 
@@ -139,6 +146,7 @@ function drain_events() {
 // Run a batch of lines concurrently (up to `max_parallel` workers at once)
 function run_batch_parallel(cur_cfg, batch) {
 	ensure_dir(WORKER_DIR, 0o700);
+	let base_dev = discover_base_device(cur_cfg.globals);
 	let handles = [];
 	for (let line in batch) {
 		let iface = line.iface;
@@ -166,7 +174,9 @@ function run_batch_parallel(cur_cfg, batch) {
 			for (let k in keys(updated)) st[k] = updated[k];
 			st.raw_rx_bytes = st.rx_bytes || 0;
 			st.raw_tx_bytes = st.tx_bytes || 0;
-			update_rates(h.iface, st.rx_bytes, st.tx_bytes, st);
+			if (!base_dev || st.dev != base_dev) {
+				update_rates(h.iface, st.rx_bytes, st.tx_bytes, st);
+			}
 		}
 	}
 }
@@ -217,6 +227,7 @@ function run_scheduled(cur_cfg) {
 
 function sample_rates_only(cur_cfg) {
 	let changed = false;
+	let base_dev = discover_base_device(cur_cfg.globals);
 	let mwan = list_mwan3_status();
 	let sig = mwan_online_sig(mwan);
 	for (let line in cur_cfg.lines) {
@@ -226,11 +237,29 @@ function sample_rates_only(cur_cfg) {
 			st.mwan3 = next_mw;
 			changed = true;
 		}
-		let rt = resolve_iface_runtime(line.iface, line.device);
-		if (rt.dev) {
-			st.raw_rx_bytes = rt.rx_bytes || 0;
-			st.raw_tx_bytes = rt.tx_bytes || 0;
-			update_rates(line.iface, rt.rx_bytes, rt.tx_bytes, st);
+		let dev = st.dev || line.device || '';
+		let rx = 0;
+		let tx = 0;
+		if (dev && fs.stat('/sys/class/net/' + dev)) {
+			let stats = read_net_bytes(dev);
+			rx = stats.rx;
+			tx = stats.tx;
+			if (!st.dev) st.dev = dev;
+		} else {
+			let rt = resolve_iface_runtime(line.iface, line.device);
+			dev = rt.dev || '';
+			if (dev) {
+				st.dev = dev;
+				rx = rt.rx_bytes || 0;
+				tx = rt.tx_bytes || 0;
+			}
+		}
+		if (dev) {
+			st.raw_rx_bytes = rx;
+			st.raw_tx_bytes = tx;
+			if (!base_dev || dev != base_dev) {
+				update_rates(line.iface, rx, tx, st);
+			}
 			changed = true;
 		}
 	}
@@ -249,8 +278,31 @@ function sample_rates_only(cur_cfg) {
 	if (changed) save_snapshot();
 }
 
+function cleanup_expired_portal_rule() {
+	let raw = fs.readfile(PORTAL_RULE_FILE);
+	if (!raw) return;
+	let s = parse_json_safe(raw);
+	if (!s || !s.expires || time() < s.expires) return;
+	// Serialize with rpcd select_portal()/clear_portal() and re-read the file
+	// under the shared lock, so a freshly written selection is never removed.
+	let lk = try_lock(PORTAL_LOCK_NAME);
+	if (!lk) return;
+	try {
+		raw = fs.readfile(PORTAL_RULE_FILE);
+		s = raw ? parse_json_safe(raw) : null;
+		if (s && s.expires && time() >= s.expires) {
+			exec_cmd('ip -4 rule del pref 951');
+			fs.unlink(PORTAL_RULE_FILE);
+		}
+	} catch (e) {
+		log_msg('warn', '清理过期门户选路规则异常: ' + to_str(e));
+	}
+	release_lock(lk);
+}
+
 function tick() {
 	if (!running) return;
+	cleanup_expired_portal_rule();
 	let now = time();
 	if (reload_cfg) {
 		reload_cfg = false;
