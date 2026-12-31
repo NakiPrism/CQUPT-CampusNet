@@ -119,10 +119,11 @@ return view.extend({
 		var container = E('div', { class: 'cbi-map' });
 		this.draw(container, data);
 		poll.add(L.bind(function () {
+			if (document.hidden) return Promise.resolve();
 			return callStatus().then(L.bind(function (fresh) {
 				if (fresh && fresh.ok) this.draw(container, fresh);
 			}, this));
-		}, this), 5);
+		}, this), 10);
 		return container;
 	},
 

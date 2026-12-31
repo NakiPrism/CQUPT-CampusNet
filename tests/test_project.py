@@ -1,10 +1,10 @@
-"""Offline verification suite for campusnet-ax6000 v3.0.8."""
+"""Offline verification suite for campusnet-ax6000 v3.0.9."""
 import base64, hashlib, io, json, re, tarfile, zlib
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
-EXPECTED_VERSION = '3.0.8'
-EXPECTED_PKGVER = '3.0.8-r1'
+EXPECTED_VERSION = '3.0.9'
+EXPECTED_PKGVER = '3.0.9-r1'
 
 
 def xor_hex(s, key=0x29):
@@ -498,6 +498,61 @@ def test_v308_input_and_rule_verification():
     assert "保存失败: ' + (r && r.error ? r.error : '未知错误')" in js
 
 
+def test_v309_status_hotpath_children_and_secret_rollback():
+    cm = (ROOT / 'root/usr/lib/campusnet/common.uc').read_text(encoding='utf-8')
+    assert 'function ubus_iface_info(iface, conn)' in cm
+    assert 'function rtnl_addr_map()' in cm
+    assert 'function rtnl_dev_addrs(target_dev, addr_map)' in cm
+    assert 'function resolve_iface_runtime(iface, fallback_dev, ubus_conn, addr_map)' in cm
+    assert 'let info = ubus_iface_info(iface, ubus_conn);' in cm
+    assert 'let addrs = dev ? rtnl_dev_addrs(dev, addr_map) :' in cm
+    assert 'function discover_base_device(globals, ubus_conn)' in cm
+    assert 'function list_macvlan_children(base_dev)' in cm
+    assert "if (s.type != 'macvlan' || !s.name || !is_safe_dev(s.name)) return;" in cm
+    assert 'if (s.ifname == base_dev) children[s.name] = true;' in cm
+    assert 'rtnl_addr_map, rtnl_dev_addrs' in cm
+    assert 'list_macvlan_children, log_msg, read_logs' in cm
+
+    dm = (ROOT / 'root/usr/lib/campusnet/daemon.uc').read_text(encoding='utf-8')
+    assert 'list_macvlan_children' in dm
+    assert 'let children = list_macvlan_children(base_dev);' in dm
+    assert '} else if (children[st.dev]) {' in dm
+
+    tr = (ROOT / 'root/usr/lib/campusnet/traffic.uc').read_text(encoding='utf-8')
+    assert "const CAKE_CACHE_FILE = RUN_DIR + '/cake_stats.json';" in tr
+    assert 'const CAKE_CACHE_TTL = 4;' in tr
+    assert 'function collect_cake_stats()' in tr
+    assert 'function get_cake_stats()' in tr
+    assert 'atomic_write(CAKE_CACHE_FILE,' in tr
+
+    vt = (ROOT / 'root/usr/lib/campusnet/vault.uc').read_text(encoding='utf-8')
+    assert 'function is_valid_secret(secret)' in vt
+    assert 'export { is_valid_secret, set_secret' in vt
+    assert 'if (!is_valid_secret(secret)) return false;' in vt
+
+    rpcd = (ROOT / 'root/usr/libexec/rpcd/luci.campusnet').read_text(encoding='utf-8')
+    assert "import * as ubus from 'ubus';" in rpcd
+    assert 'rtnl_addr_map, read_mwan3track_info' in rpcd
+    assert 'is_valid_secret' in rpcd
+    assert 'let ubus_conn = ubus.connect();' in rpcd
+    assert 'let addr_map = rtnl_addr_map();' in rpcd
+    assert 'let base_dev = discover_base_device(cfg.globals, ubus_conn);' in rpcd
+    assert 'resolve_iface_runtime(l.iface, l.device, ubus_conn, addr_map)' in rpcd
+    assert 'if (ubus_conn) ubus_conn.disconnect();' in rpcd
+    assert 'function rollback_new_line(iface)' in rpcd
+    assert 'rollback_new_line(r.iface);' in rpcd
+    assert 'if (!has_secret(src.iface)) {' in rpcd
+    assert "reply({ ok: false, error: '源线路尚未保存密码，无法一键配对' });" in rpcd
+    assert 'if (password && !set_secret(r.iface, password)) {' in rpcd
+    assert 'if (!copied) {' in rpcd
+    assert 'secret_copied: true' in rpcd
+    assert 'if (args.password && length(args.password) > 0) set_secret' not in rpcd
+
+    ov = (ROOT / 'root/www/luci-static/resources/view/campusnet/overview.js').read_text(encoding='utf-8')
+    assert 'if (document.hidden) return Promise.resolve();' in ov
+    assert '}, this), 10);' in ov
+
+
 if __name__ == '__main__':
     for fn in (
         test_version_consistency,
@@ -517,6 +572,7 @@ if __name__ == '__main__':
         test_v306_code_and_packaging_hardening,
         test_v307_runtime_and_security_hardening,
         test_v308_input_and_rule_verification,
+        test_v309_status_hotpath_children_and_secret_rollback,
     ):
         fn()
         print('PASS', fn.__name__)

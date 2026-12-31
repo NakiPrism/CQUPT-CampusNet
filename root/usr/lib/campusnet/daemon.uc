@@ -8,8 +8,8 @@ import * as uloop from 'uloop';
 import {
 	VERSION, RUN_DIR, STATE_FILE, PID_FILE, EVENTS_FILE, to_str, self_pid,
 	ensure_dir, atomic_write, load_config, parse_json_safe, resolve_iface_runtime,
-	read_net_bytes, discover_base_device, shell_quote, log_msg, delete_portal_rule,
-	try_lock, release_lock
+	read_net_bytes, discover_base_device, list_macvlan_children, shell_quote, log_msg,
+	delete_portal_rule, try_lock, release_lock
 } from './common.uc';
 import { sync_traffic, reset_all, check_flow_offloading } from './traffic.uc';
 import { list_mwan3_status } from './network.uc';
@@ -86,6 +86,7 @@ function update_rates(iface, rx, tx, st) {
 function normalize_parent_counters(cur_cfg) {
 	let base_dev = discover_base_device(cur_cfg.globals);
 	if (!base_dev) return;
+	let children = list_macvlan_children(base_dev);
 	let parent_iface = null;
 	let child_rx = 0;
 	let child_tx = 0;
@@ -97,7 +98,7 @@ function normalize_parent_counters(cur_cfg) {
 		if (st.raw_tx_bytes == null) st.raw_tx_bytes = st.tx_bytes || 0;
 		if (st.dev == base_dev) {
 			parent_iface = line.iface;
-		} else {
+		} else if (children[st.dev]) {
 			child_rx += st.raw_rx_bytes;
 			child_tx += st.raw_tx_bytes;
 			child_count++;

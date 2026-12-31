@@ -26,12 +26,17 @@ function ensure_key() {
 	}
 }
 
-function set_secret(iface, secret) {
-	if (!is_safe_iface(iface)) return false;
+function is_valid_secret(secret) {
 	if (type(secret) != 'string' || length(secret) == 0 || length(secret) > 128) return false;
 	for (let i = 0; i < length(secret); i++) {
 		if (ord(secret, i) < 32) return false;
 	}
+	return true;
+}
+
+function set_secret(iface, secret) {
+	if (!is_safe_iface(iface)) return false;
+	if (!is_valid_secret(secret)) return false;
 	ensure_dir(PRIVATE_DIR, 0o700);
 	ensure_dir(SECRET_DIR, 0o700);
 	let enc_path = SECRET_DIR + '/' + iface + '.enc';
@@ -109,4 +114,4 @@ function copy_secret(src_iface, dst_iface) {
 	return false;
 }
 
-export { set_secret, get_secret, has_secret, delete_secret, copy_secret };
+export { is_valid_secret, set_secret, get_secret, has_secret, delete_secret, copy_secret };

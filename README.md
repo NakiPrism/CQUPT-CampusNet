@@ -2,7 +2,7 @@
 
 > 专为 **OpenWrt / ImmortalWrt 25.12** 打造的纯原生校园网多线并发认证、终端额度可视化、自服务管理、加权负载均衡与 CAKE 队列控制套件（适配重庆邮电大学 CQUPT Dr.COM 校园网与京东云百里 AX6000 等设备）。
 
-![Version](https://img.shields.io/badge/version-v3.0.8-blue)
+![Version](https://img.shields.io/badge/version-v3.0.9-blue)
 ![Target](https://img.shields.io/badge/OpenWrt%20%2F%20ImmortalWrt-25.12%20(kernel%206.12)-brightgreen)
 ![Arch](https://img.shields.io/badge/arch-noarch-lightgrey)
 ![Stack](https://img.shields.io/badge/stack-ucode%20%2B%20uloop%20%2B%20rtnl%20%2B%20LuCI%20JS-orange)
@@ -89,7 +89,7 @@ flowchart LR
 campusnet-ax6000/
 ├── build.py                         # 打包脚本（支持原生 apk mkpkg v3 与纯 Python APK v2）
 ├── tests/
-│   └── test_project.py              # 离线验证与契约测试套件（17 项全量校验）
+│   └── test_project.py              # 离线验证与契约测试套件（18 项全量校验）
 ├── tools/
 │   ├── check-ucode.sh               # 路由器端 ucode -c 全量语法校验脚本
 │   ├── pack-v3-on-router.sh         # 路由器/Linux 端打包原生 APK v3 脚本
@@ -182,7 +182,7 @@ done
 ```sh
 sh tools/pack-v3-on-router.sh
 # 上传到路由器后安装：
-apk add --allow-untrusted /tmp/luci-app-campusnet-ax6000-3.0.8-r1-v3.apk
+apk add --allow-untrusted /tmp/luci-app-campusnet-ax6000-3.0.9-r1-v3.apk
 /etc/init.d/rpcd restart
 /etc/init.d/campusnet enable && /etc/init.d/campusnet restart
 ```

@@ -4,7 +4,7 @@ import { cursor } from 'uci';
 import * as ubus from 'ubus';
 import * as rtnl from 'rtnl';
 
-const VERSION = '3.0.8';
+const VERSION = '3.0.9';
 const MWAN3TRACK_DIR = '/var/run/mwan3track';
 const RUN_DIR = '/var/run/campusnet';
 const STATE_FILE = '/var/run/campusnet/state.json';
@@ -366,11 +366,12 @@ function load_config() {
 	return { globals, lines };
 }
 
-function ubus_iface_info(iface) {
-	let conn = ubus.connect();
+function ubus_iface_info(iface, conn) {
+	let own = !conn;
+	if (own) conn = ubus.connect();
 	if (!conn) return null;
 	let res = conn.call('network.interface.' + iface, 'status');
-	conn.disconnect();
+	if (own) conn.disconnect();
 	return res;
 }
 
@@ -408,11 +409,47 @@ function rtnl_ipv4_rules() {
 	return { dev_to_table, table_to_mark };
 }
 
+// One-shot Netlink dump of IPv4/IPv6 addresses, indexed by device name (and IPv4 label).
+// Callers handling many interfaces can pass the map to rtnl_dev_addrs() to avoid
+// re-dumping the full kernel address table for every line.
+function rtnl_addr_map() {
+	let map = {};
+	try {
+		let a4 = rtnl.request(rtnl.const.RTM_GETADDR, rtnl.const.NLM_F_DUMP, { family: rtnl.const.AF_INET }) || [];
+		for (let a in a4) {
+			if (!a.address) continue;
+			let ip = split(to_str(a.address), '/')[0];
+			if (!is_valid_ipv4(ip)) continue;
+			if (a.dev) {
+				if (!map[a.dev]) map[a.dev] = { v4: '', v6: '' };
+				if (!map[a.dev].v4) map[a.dev].v4 = ip;
+			}
+			if (a.label) {
+				if (!map[a.label]) map[a.label] = { v4: '', v6: '' };
+				if (!map[a.label].v4) map[a.label].v4 = ip;
+			}
+		}
+		let a6 = rtnl.request(rtnl.const.RTM_GETADDR, rtnl.const.NLM_F_DUMP, { family: rtnl.const.AF_INET6 }) || [];
+		for (let a in a6) {
+			if (!a.dev || !a.address) continue;
+			let ip6 = split(to_str(a.address), '/')[0];
+			if (match(ip6, /^(fe80:|fd|fc|::1$)/i)) continue;
+			if (!map[a.dev]) map[a.dev] = { v4: '', v6: '' };
+			if (!map[a.dev].v6) map[a.dev].v6 = ip6;
+		}
+	} catch (e) {}
+	return map;
+}
+
 // Zero-fork Netlink global IPv4 & IPv6 address lookup by device name
-function rtnl_dev_addrs(target_dev) {
+function rtnl_dev_addrs(target_dev, addr_map) {
 	let v4 = '';
 	let v6 = '';
 	if (!target_dev || !is_safe_dev(target_dev)) return { v4, v6 };
+	if (addr_map != null) {
+		let e = addr_map[target_dev];
+		return e ? { v4: e.v4 || '', v6: e.v6 || '' } : { v4: '', v6: '' };
+	}
 	try {
 		let a4 = rtnl.request(rtnl.const.RTM_GETADDR, rtnl.const.NLM_F_DUMP, { family: rtnl.const.AF_INET }) || [];
 		for (let a in a4) {
@@ -466,8 +503,8 @@ function list_mwan3_status_fast() {
 	return status;
 }
 
-function resolve_iface_runtime(iface, fallback_dev) {
-	let info = ubus_iface_info(iface);
+function resolve_iface_runtime(iface, fallback_dev, ubus_conn, addr_map) {
+	let info = ubus_iface_info(iface, ubus_conn);
 	let dev = (info && (info.l3_device || info.device)) || fallback_dev || '';
 	let ip = '';
 	if (info && type(info['ipv4-address']) == 'array' && length(info['ipv4-address']) > 0) {
@@ -482,7 +519,7 @@ function resolve_iface_runtime(iface, fallback_dev) {
 			}
 		}
 	}
-	let addrs = dev ? rtnl_dev_addrs(dev) : { v4: '', v6: '' };
+	let addrs = dev ? rtnl_dev_addrs(dev, addr_map) : { v4: '', v6: '' };
 	if (!ip && addrs.v4) ip = addrs.v4;
 	if (!ip && dev && is_safe_dev(dev)) {
 		let r = exec_cmd('ip -4 -o addr show dev ' + shell_quote(dev));
@@ -522,12 +559,25 @@ function check_v6_health(v6_iface) {
 	return { exists: true, up: !!info.up, has_addr, has_default_route };
 }
 
-function discover_base_device(globals) {
+function discover_base_device(globals, ubus_conn) {
 	if (globals.base_device && is_safe_dev(globals.base_device)) return globals.base_device;
-	let info = ubus_iface_info(globals.base_iface);
+	let info = ubus_iface_info(globals.base_iface, ubus_conn);
 	if (info && (info.l3_device || info.device)) return info.l3_device || info.device;
 	let ctx = cursor();
 	return ctx.get('network', globals.base_iface, 'device') || ctx.get('network', globals.base_iface, 'ifname') || 'eth1';
+}
+
+// Devices defined as UCI `config device` with type macvlan whose parent is base_dev.
+// Only these children roll their traffic counters into the base device.
+function list_macvlan_children(base_dev) {
+	let children = {};
+	if (!base_dev || !is_safe_dev(base_dev)) return children;
+	let ctx = cursor();
+	ctx.foreach('network', 'device', (s) => {
+		if (s.type != 'macvlan' || !s.name || !is_safe_dev(s.name)) return;
+		if (s.ifname == base_dev) children[s.name] = true;
+	});
+	return children;
 }
 
 function log_msg(level, msg) {
@@ -572,6 +622,6 @@ export {
 	is_safe_iface, is_safe_dev, is_valid_mac, normalize_mac_colon,
 	normalize_mac_raw, full_account, parse_json_safe, find_slot_conflict,
 	load_config, ubus_iface_info, read_net_bytes, rtnl_ipv4_rules,
-	rtnl_dev_addrs, read_mwan3track_info, list_mwan3_status_fast,
-	resolve_iface_runtime, check_v6_health, discover_base_device, log_msg, read_logs
+	rtnl_addr_map, rtnl_dev_addrs, read_mwan3track_info, list_mwan3_status_fast,
+	resolve_iface_runtime, check_v6_health, discover_base_device, list_macvlan_children, log_msg, read_logs
 };

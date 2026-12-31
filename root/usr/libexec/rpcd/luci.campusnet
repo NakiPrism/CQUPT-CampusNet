@@ -2,15 +2,16 @@
 // Native rpcd ubus backend v3.0.0 for luci-app-campusnet (OpenWrt / ImmortalWrt 25.12).
 // Passwords are strictly write-only and never returned in any RPC response.
 import * as fs from 'fs';
+import * as ubus from 'ubus';
 import { cursor } from 'uci';
 import {
 	VERSION, STATE_FILE, PID_FILE, RUN_DIR, to_str, load_config, parse_json_safe,
 	resolve_iface_runtime, discover_base_device, full_account, find_slot_conflict,
-	rtnl_ipv4_rules, read_mwan3track_info,
+	rtnl_ipv4_rules, rtnl_addr_map, read_mwan3track_info,
 	is_safe_iface, is_valid_ipv4, is_valid_mac, try_lock, release_lock,
 	atomic_write, exec_cmd, shell_quote, read_logs, log_msg, rand_int, delete_portal_rule
 } from '/usr/lib/campusnet/common.uc';
-import { set_secret, get_secret, has_secret, delete_secret, copy_secret } from '/usr/lib/campusnet/vault.uc';
+import { set_secret, get_secret, has_secret, delete_secret, copy_secret, is_valid_secret } from '/usr/lib/campusnet/vault.uc';
 import { check_status, login, logout } from '/usr/lib/campusnet/portal.uc';
 import { query_online_sessions, kick_conflicting_sessions } from '/usr/lib/campusnet/selfservice.uc';
 import {
@@ -39,6 +40,22 @@ function notify_daemon(sig) {
 	if (pid && match(pid, /^[0-9]+$/)) {
 		exec_cmd(`kill -${sig} ${pid}`);
 	}
+}
+
+// Best-effort rollback after add_virtual_line() succeeded but persisting the
+// line's credential failed, so no half-configured virtual line is left behind.
+function rollback_new_line(iface) {
+	try {
+		let cfg = load_config();
+		delete_virtual_line(cfg.globals, iface);
+	} catch (e) {}
+	try {
+		let ctx = cursor();
+		ctx.delete('campusnet', iface);
+		ctx.commit('campusnet');
+	} catch (e) {}
+	try { delete_secret(iface); } catch (e) {}
+	notify_daemon('HUP');
 }
 
 function read_input() {
@@ -96,7 +113,9 @@ function build_status() {
 	let mwan = list_mwan3_status();
 	let cake = get_cake_stats();
 	let offload = check_flow_offloading();
-	let base_dev = discover_base_device(cfg.globals);
+	let ubus_conn = ubus.connect();
+	let addr_map = rtnl_addr_map();
+	let base_dev = discover_base_device(cfg.globals, ubus_conn);
 
 	let rows = [];
 	let online_count = 0;
@@ -105,7 +124,7 @@ function build_status() {
 	let total_tx_mbps = 0.0;
 
 	for (let l in cfg.lines) {
-		let rt = resolve_iface_runtime(l.iface, l.device);
+		let rt = resolve_iface_runtime(l.iface, l.device, ubus_conn, addr_map);
 		let st = snap.lines?.[l.iface] || {};
 		let mw = mwan[l.iface] || 'unknown';
 		let v6_iface = (l.iface == cfg.globals.base_iface) ? 'wan6' : (l.iface + '_6');
@@ -160,7 +179,7 @@ function build_status() {
 			cake_up: rt.dev ? (cake.by_dev?.[rt.dev] || null) : null,
 		});
 	}
-	return {
+	let result = {
 		ok: true,
 		version: VERSION,
 		base_dev,
@@ -181,6 +200,8 @@ function build_status() {
 		daemon_running: is_daemon_running(),
 		ts: time(),
 	};
+	if (ubus_conn) ubus_conn.disconnect();
+	return result;
 }
 
 const methods = {
@@ -516,6 +537,11 @@ if (method == 'status' || method == 'lines') {
 	let acc = trim(args.account || '');
 	let isp = args.isp || 'cmcc';
 	let term = args.terminal == 'mobile' ? 'mobile' : 'desktop';
+	let password = args.password != null ? to_str(args.password) : '';
+	if (password && !is_valid_secret(password)) {
+		reply({ ok: false, error: '密码格式无效（长度需为 1–128，且不能包含控制字符）' });
+		exit(0);
+	}
 	let conflict = find_slot_conflict(cfg.lines, '', acc, isp, term);
 	if (conflict) {
 		let label = term == 'mobile' ? '手机端' : '电脑端';
@@ -541,7 +567,11 @@ if (method == 'status' || method == 'lines') {
 	if (args.down_mbit && int(args.down_mbit) > 0) ctx.set('campusnet', r.iface, 'down_mbit', to_str(int(args.down_mbit)));
 	if (args.up_mbit && int(args.up_mbit) > 0) ctx.set('campusnet', r.iface, 'up_mbit', to_str(int(args.up_mbit)));
 	ctx.commit('campusnet');
-	if (args.password && length(args.password) > 0) set_secret(r.iface, args.password);
+	if (password && !set_secret(r.iface, password)) {
+		rollback_new_line(r.iface);
+		reply({ ok: false, error: '密码保存失败，已回滚新建线路' });
+		exit(0);
+	}
 	notify_daemon('HUP');
 	reply({ ok: true, iface: r.iface, dev: r.dev, mac: r.mac });
 } else if (method == 'pair_slot') {
@@ -550,6 +580,10 @@ if (method == 'status' || method == 'lines') {
 	let src = filter(cfg.lines, (l) => l.iface == args.src_iface)[0];
 	if (!src || !src.account) {
 		reply({ ok: false, error: '源线路未配置账号' });
+		exit(0);
+	}
+	if (!has_secret(src.iface)) {
+		reply({ ok: false, error: '源线路尚未保存密码，无法一键配对' });
 		exit(0);
 	}
 	let target_term = src.terminal == 'mobile' ? 'desktop' : 'mobile';
@@ -579,9 +613,14 @@ if (method == 'status' || method == 'lines') {
 	if (src.up_mbit) ctx.set('campusnet', r.iface, 'up_mbit', to_str(src.up_mbit));
 	ctx.commit('campusnet');
 	let copied = copy_secret(src.iface, r.iface);
+	if (!copied) {
+		rollback_new_line(r.iface);
+		reply({ ok: false, error: '凭据复制失败，已回滚新建线路，请先为源线路重新保存密码' });
+		exit(0);
+	}
 	notify_daemon('HUP');
 	log_msg('info', sprintf('已为 %s (%s) 一键配对 %s 线路 %s (%s)', src.owner || '-', full_account(src.account, src.isp), target_term, r.iface, r.dev));
-	reply({ ok: true, iface: r.iface, dev: r.dev, terminal: target_term, secret_copied: copied });
+	reply({ ok: true, iface: r.iface, dev: r.dev, terminal: target_term, secret_copied: true });
 } else if (method == 'line_delete') {
 	let cfg = load_config();
 	let iface = args.iface;

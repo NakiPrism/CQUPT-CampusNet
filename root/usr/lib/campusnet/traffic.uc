@@ -6,7 +6,7 @@
 import * as fs from 'fs';
 import { cursor } from 'uci';
 import {
-	to_str, exec_cmd, shell_quote, parse_json_safe, is_safe_dev,
+	RUN_DIR, to_str, exec_cmd, shell_quote, parse_json_safe, is_safe_dev, atomic_write,
 	rtnl_ipv4_rules, list_mwan3_status_fast,
 	resolve_iface_runtime, discover_base_device, ensure_dir, log_msg
 } from './common.uc';
@@ -15,6 +15,8 @@ const TABLE = 'campusnet';
 const IFB_PREFIX = 'cnq';
 const IFB_STATE = '/var/run/campusnet/ifb';
 const NFT_SIG_FILE = '/var/run/campusnet/nft.sig';
+const CAKE_CACHE_FILE = RUN_DIR + '/cake_stats.json';
+const CAKE_CACHE_TTL = 4;
 let last_sync_log = '';
 
 function check_flow_offloading() {
@@ -421,7 +423,7 @@ function sync_traffic(cfg) {
 }
 
 // Returns { by_dev: { dev -> stats }, down_by_iface: { iface -> stats } }
-function get_cake_stats() {
+function collect_cake_stats() {
 	let r = exec_cmd('tc -j -s qdisc show');
 	let by_dev = {};
 	if (r.rc == 0) {
@@ -449,6 +451,22 @@ function get_cake_stats() {
 		}
 	}
 	return { by_dev, down_by_iface };
+}
+
+// Short shared TTL cache (tmpfs) so multiple status polls within a few seconds
+// do not each fork `tc -j -s qdisc show`.
+function get_cake_stats() {
+	let now = time();
+	let cached = parse_json_safe(fs.readfile(CAKE_CACHE_FILE) || '');
+	if (cached && cached.ts && cached.data && now >= cached.ts && (now - cached.ts) <= CAKE_CACHE_TTL) {
+		return cached.data;
+	}
+	let data = collect_cake_stats();
+	try {
+		ensure_dir(RUN_DIR, 0o700);
+		atomic_write(CAKE_CACHE_FILE, sprintf('%J\n', { ts: now, data }), 0o600);
+	} catch (e) {}
+	return data;
 }
 
 export {
