@@ -9,7 +9,7 @@ from pathlib import Path
 import argparse, gzip, hashlib, io, shutil, subprocess, tarfile, tempfile, time, zlib
 
 PKG_NAME = 'luci-app-campusnet-ax6000'
-PKG_VERSION = '3.0.4-r1'
+PKG_VERSION = '3.0.5-r1'
 PKG_DESC = 'Native OpenWrt 25.12 CQUPT dual-stack multi-WAN auth, quota, self-service, uloop/rtnl engine, nftables balancer and CAKE manager'
 PKG_LICENSE = 'MIT'
 PKG_MAINTAINER = 'Local'

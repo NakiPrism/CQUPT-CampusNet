@@ -1,10 +1,10 @@
-"""Offline verification suite for campusnet-ax6000 v3.0.4."""
+"""Offline verification suite for campusnet-ax6000 v3.0.5."""
 import base64, hashlib, io, json, re, tarfile, zlib
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
-EXPECTED_VERSION = '3.0.4'
-EXPECTED_PKGVER = '3.0.4-r1'
+EXPECTED_VERSION = '3.0.5'
+EXPECTED_PKGVER = '3.0.5-r1'
 
 
 def xor_hex(s, key=0x29):
@@ -317,6 +317,11 @@ def test_landrop_package_sync_and_hardening():
         'X-Frame-Options: SAMEORIGIN', 'Referrer-Policy: no-referrer',
         'function clip_lock()', 'const CLIP_LOCK',
         '.landrop_part_', 'rand_hex(4)', 'Content-Security-Policy: default-src',
+        'function handle_file_stream(sock, req, abs_path, download, safe_download)',
+        "let send_mime = safe ? 'application/octet-stream' : mime;",
+        "let dl_name = safe ? (fname + '.bin') : fname;",
+        "req.query.safe == '1'",
+        "let s = type(data) == 'string' ? data : to_str(data);",
     ):
         assert needle in uc, needle
 
@@ -334,6 +339,9 @@ def test_landrop_package_sync_and_hardening():
     assert "onclick=\"deleteClip(" not in html
     # Every state-changing fetch must carry the CSRF header.
     assert html.count('headers: POST_HEADERS') >= 6
+    assert 'function isRiskyDownload(name)' in html
+    assert '手机安全下载' in html
+    assert '&safe=1' in html
 
     init = pkg_init.read_text(encoding='utf-8')
     assert 'WORKERS=4' in init and 'procd_open_instance "worker$i"' in init

@@ -202,7 +202,10 @@ function rfc5987_encode(name) {
 }
 
 function safe_send(sock, data) {
-	let s = to_str(data);
+	// Never run binary payloads through to_str(): sprintf('%s') truncates at NUL bytes,
+	// which silently corrupted every APK/binary download. Strings (file buffers) are
+	// already length-aware in ucode and must be sent as-is.
+	let s = type(data) == 'string' ? data : to_str(data);
 	let total = length(s);
 	let sent = 0;
 	while (sent < total) {
@@ -357,7 +360,7 @@ function unique_dest_path(dir_abs, filename, overwrite) {
 	return { name: stem + '_' + to_str(time()) + ext, abs: dir_abs + '/' + stem + '_' + to_str(time()) + ext };
 }
 
-function handle_file_stream(sock, req, abs_path, download) {
+function handle_file_stream(sock, req, abs_path, download, safe_download) {
 	let st = fs.stat(abs_path);
 	if (!st || st.type != 'file') {
 		send_json(sock, 404, { ok: false, error: '文件不存在' });
@@ -367,6 +370,10 @@ function handle_file_stream(sock, req, abs_path, download) {
 	let slash = rindex(abs_path, '/');
 	let fname = slash >= 0 ? substr(abs_path, slash + 1) : abs_path;
 	let mime = guess_mime(fname);
+	// `safe=1` forces a generic binary response with a harmless `.bin` suffix so mobile
+	// browsers that block APK/EXE downloads from plain-HTTP pages let the file through.
+	let safe = !!safe_download && !!download;
+	let send_mime = safe ? 'application/octet-stream' : mime;
 
 	let start = 0;
 	let end = size > 0 ? size - 1 : 0;
@@ -396,7 +403,7 @@ function handle_file_stream(sock, req, abs_path, download) {
 
 	let content_len = size == 0 ? 0 : (end - start + 1);
 	let extra = 'Accept-Ranges: bytes\r\n';
-	if (mime == 'text/html; charset=utf-8' || mime == 'image/svg+xml') {
+	if (!safe && (mime == 'text/html; charset=utf-8' || mime == 'image/svg+xml')) {
 		// Uploaded documents are untrusted: render them sandboxed with no script execution,
 		// so a preview can never call the LAN file APIs with this origin's privileges.
 		extra += "Content-Security-Policy: sandbox; default-src 'none'; style-src 'unsafe-inline'; img-src data: blob:; media-src data: blob:\r\n";
@@ -405,11 +412,12 @@ function handle_file_stream(sock, req, abs_path, download) {
 		extra += sprintf('Content-Range: bytes %d-%d/%d\r\n', start, end, size);
 	}
 	if (download) {
-		extra += sprintf("Content-Disposition: attachment; filename=\"file\"; filename*=UTF-8''%s\r\n", rfc5987_encode(fname));
+		let dl_name = safe ? (fname + '.bin') : fname;
+		extra += sprintf("Content-Disposition: attachment; filename=\"file\"; filename*=UTF-8''%s\r\n", rfc5987_encode(dl_name));
 	}
 	let hdr = sprintf(
 		'HTTP/1.1 %d %s\r\nContent-Type: %s\r\nContent-Length: %d\r\nConnection: close\r\n%s\r\n',
-		status_code, status_text, mime, content_len, extra
+		status_code, status_text, send_mime, content_len, extra
 	);
 	if (!safe_send(sock, hdr)) return;
 	if (req.method == 'HEAD' || content_len == 0) return;
@@ -568,7 +576,7 @@ function handle_request(sock) {
 			send_json(sock, 400, { ok: false, error: '非法路径' });
 			return;
 		}
-		handle_file_stream(sock, req, target.abs, p == '/api/download');
+		handle_file_stream(sock, req, target.abs, p == '/api/download', p == '/api/download' && req.query.safe == '1');
 		return;
 	}
 
