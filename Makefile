@@ -1,7 +1,7 @@
 include $(TOPDIR)/rules.mk
 
 PKG_NAME:=luci-app-campusnet-ax6000
-PKG_VERSION:=3.0.3
+PKG_VERSION:=3.0.4
 PKG_RELEASE:=1
 
 PKG_LICENSE:=MIT
@@ -45,9 +45,11 @@ define Package/luci-app-campusnet-ax6000/install
 	$(CP) $(CURDIR)/root/. $(1)/
 	chmod 0755 \
 		$(1)/etc/init.d/campusnet \
+		$(1)/etc/init.d/landrop \
 		$(1)/etc/hotplug.d/iface/95-campusnet \
 		$(1)/usr/lib/campusnet/daemon.uc \
 		$(1)/usr/lib/campusnet/worker.uc \
+		$(1)/usr/share/landrop/landrop.uc \
 		$(1)/usr/libexec/rpcd/luci.campusnet
 	chmod 0600 $(1)/etc/config/campusnet
 endef

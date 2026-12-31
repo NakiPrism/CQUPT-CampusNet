@@ -1,10 +1,10 @@
-"""Offline verification suite for campusnet-ax6000 v3.0.3."""
+"""Offline verification suite for campusnet-ax6000 v3.0.4."""
 import base64, hashlib, io, json, re, tarfile, zlib
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
-EXPECTED_VERSION = '3.0.3'
-EXPECTED_PKGVER = '3.0.3-r1'
+EXPECTED_VERSION = '3.0.4'
+EXPECTED_PKGVER = '3.0.4-r1'
 
 
 def xor_hex(s, key=0x29):
@@ -215,6 +215,7 @@ def test_apk_package_structure():
         for must_have in (
             'etc/config/campusnet',
             'etc/init.d/campusnet',
+            'etc/init.d/landrop',
             'etc/hotplug.d/iface/95-campusnet',
             'lib/apk/packages/luci-app-campusnet-ax6000.conffiles',
             'lib/apk/packages/luci-app-campusnet-ax6000.conffiles_static',
@@ -227,6 +228,8 @@ def test_apk_package_structure():
             'usr/lib/campusnet/traffic.uc',
             'usr/lib/campusnet/network.uc',
             'usr/libexec/rpcd/luci.campusnet',
+            'usr/share/landrop/landrop.uc',
+            'usr/share/landrop/index.html',
             'www/luci-static/resources/view/campusnet/overview.js',
             'www/luci-static/resources/view/campusnet/lines.js',
             'www/luci-static/resources/view/campusnet/settings.js',
@@ -234,10 +237,12 @@ def test_apk_package_structure():
             assert must_have in names, must_have
         for exec_path in (
             'etc/init.d/campusnet',
+            'etc/init.d/landrop',
             'etc/hotplug.d/iface/95-campusnet',
             'usr/lib/campusnet/daemon.uc',
             'usr/lib/campusnet/worker.uc',
             'usr/libexec/rpcd/luci.campusnet',
+            'usr/share/landrop/landrop.uc',
         ):
             assert dt.getmember(exec_path).mode == 0o755, exec_path
         assert dt.getmember('etc/config/campusnet').mode == 0o600
@@ -293,6 +298,48 @@ def test_parent_counter_normalization():
     assert 'dynamic_weight' not in uci_cfg
 
 
+def test_landrop_package_sync_and_hardening():
+    src = ROOT / 'tools/landrop'
+    pkg_uc = ROOT / 'root/usr/share/landrop/landrop.uc'
+    pkg_html = ROOT / 'root/usr/share/landrop/index.html'
+    pkg_init = ROOT / 'root/etc/init.d/landrop'
+    # tools/landrop is the canonical source; root/ contains the packaged copy.
+    assert pkg_uc.read_bytes() == (src / 'landrop.uc').read_bytes()
+    assert pkg_html.read_bytes() == (src / 'index.html').read_bytes()
+    assert pkg_init.read_bytes() == (src / 'landrop.init').read_bytes()
+
+    uc = pkg_uc.read_text(encoding='utf-8')
+    for needle in (
+        'socket.SO_REUSEPORT', 'fs.realpath', 'function is_within_root(abs)',
+        'if (!is_within_root(abs)) return null;',
+        "req.method == 'POST' && req.headers['x-landrop'] != '1'",
+        'Content-Security-Policy: sandbox', 'X-Content-Type-Options: nosniff',
+        'X-Frame-Options: SAMEORIGIN', 'Referrer-Policy: no-referrer',
+        'function clip_lock()', 'const CLIP_LOCK',
+        '.landrop_part_', 'rand_hex(4)', 'Content-Security-Policy: default-src',
+    ):
+        assert needle in uc, needle
+
+    html = pkg_html.read_text(encoding='utf-8')
+    assert "const POST_HEADERS = {'Content-Type': 'application/json', 'X-Landrop': '1'};" in html
+    assert "xhr.setRequestHeader('X-Landrop', '1');" in html
+    assert 'data-action="rename"' in html and 'data-action="delete"' in html
+    assert 'data-crumb=' in html and 'data-action="copy-clip"' in html
+    # Filename-derived inline JS handlers (stored XSS vector) must not come back.
+    assert 'const click = it.is_dir' not in html
+    assert "onclick=\"loadList('${" not in html
+    assert 'onclick="openPreview(' not in html
+    assert 'onclick="renameItem(' not in html
+    assert 'onclick="deleteItem(' not in html
+    assert "onclick=\"deleteClip(" not in html
+    # Every state-changing fetch must carry the CSRF header.
+    assert html.count('headers: POST_HEADERS') >= 6
+
+    init = pkg_init.read_text(encoding='utf-8')
+    assert 'WORKERS=4' in init and 'procd_open_instance "worker$i"' in init
+    assert 'procd_set_param command "$PROG" "$SCRIPT"' in init
+
+
 if __name__ == '__main__':
     for fn in (
         test_version_consistency,
@@ -308,6 +355,7 @@ if __name__ == '__main__':
         test_logging_lock_and_cake_drift_hardening,
         test_ipv6_track_targets_reachable_defaults,
         test_parent_counter_normalization,
+        test_landrop_package_sync_and_hardening,
     ):
         fn()
         print('PASS', fn.__name__)

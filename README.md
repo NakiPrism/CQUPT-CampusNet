@@ -2,7 +2,7 @@
 
 > 专为 **OpenWrt / ImmortalWrt 25.12** 打造的纯原生校园网多线并发认证、终端额度可视化、自服务管理、加权负载均衡与 CAKE 队列控制套件（适配重庆邮电大学 CQUPT Dr.COM 校园网与京东云百里 AX6000 等设备）。
 
-![Version](https://img.shields.io/badge/version-v3.0.3-blue)
+![Version](https://img.shields.io/badge/version-v3.0.4-blue)
 ![Target](https://img.shields.io/badge/OpenWrt%20%2F%20ImmortalWrt-25.12%20(kernel%206.12)-brightgreen)
 ![Arch](https://img.shields.io/badge/arch-noarch-lightgrey)
 ![Stack](https://img.shields.io/badge/stack-ucode%20%2B%20uloop%20%2B%20rtnl%20%2B%20LuCI%20JS-orange)
@@ -58,6 +58,12 @@
 - **推荐 `mwan3_native` 模式（适配 `mwan3-nft 3.6+`）**：由 `table inet mwan3` 单通完成 **IPv4 TCP + UDP/QUIC + IPv6** 全部流量的 `numgen` 加权均衡，消除重复 `prerouting` 打标开销；同时保留 `weighted_rr` 兼容旧版 `mwan3 2.12`。
 - **上下行 `CAKE` 校园网低延迟调优**：下行经 `ifb`（`cnq0..19`）启用 `ingress ethernet diffserv4 nat dual-dsthost rtt 30ms`，上行启用 `ack-filter ethernet diffserv4 nat dual-srchost rtt 30ms`（RTT 可在设置页切换 `30ms/50ms/100ms`）；多线并发时父物理口上传带宽自动按活跃线路总上传扩容（上限 `2400mbit`）。
 
+### 7. LanDrop 局域网文件快传（可选，v3.0.4 起随包提供）
+- **零依赖网页文件服务**：`ucode` + 原生 `socket` 实现，直接流式读写磁盘（`/mnt/mmcblk0p7/share`），支持拖拽多文件上传、目录浏览、新建/重命名/删除、图片/视频/音频/PDF/文本预览，以及文本快传（最近 30 条）。
+- **4 个 procd worker + `SO_REUSEPORT`**：单进程 `ucode` 改为 4 个共享端口的 worker，内核分发连接；大文件传输不再阻塞页面和其他客户端。
+- **安全加固**：`realpath` 校验目标路径防止符号链接逃出共享目录；所有 `POST` 接口要求 `X-Landrop: 1` 请求头（防跨站请求伪造）；上传的 HTML/SVG 预览通过 CSP `sandbox` 禁止脚本执行；输出 `nosniff` / `no-referrer` / `X-Frame-Options` 响应头；界面文件列表用 `data-*` + 事件委托渲染，文件名中的特殊字符不再进入内联脚本；快传记录与上传临时文件使用唯一名并加锁。
+- **默认不随插件自动启用**：包内提供 `/etc/init.d/landrop`，可按需 `enable`/`start`；仅监听 `192.168.1.1:8088`（LAN 侧，无登录鉴权，依赖防火墙隔离 WAN）。
+
 ---
 
 ## 架构概览
@@ -82,14 +88,16 @@ flowchart LR
 campusnet-ax6000/
 ├── build.py                         # 打包脚本（支持原生 apk mkpkg v3 与纯 Python APK v2）
 ├── tests/
-│   └── test_project.py              # 离线验证与契约测试套件（10 项全量校验）
+│   └── test_project.py              # 离线验证与契约测试套件（14 项全量校验）
 ├── tools/
 │   ├── check-ucode.sh               # 路由器端 ucode -c 全量语法校验脚本
-│   └── pack-v3-on-router.sh         # 路由器/Linux 端打包原生 APK v3 脚本
+│   ├── pack-v3-on-router.sh         # 路由器/Linux 端打包原生 APK v3 脚本
+│   └── landrop/                     # LanDrop 源文件（landrop.uc / index.html / landrop.init，与 root/ 内副本保持一致）
 └── root/
     ├── etc/
     │   ├── config/campusnet         # 默认 UCI 配置（含 conffiles 升级保护）
     │   ├── init.d/campusnet         # procd 服务脚本
+    │   ├── init.d/landrop           # LanDrop procd 服务脚本（4 workers，可选启用）
     │   └── hotplug.d/iface/95-campusnet
     └── usr/
         ├── lib/campusnet/
@@ -102,6 +110,7 @@ campusnet-ax6000/
         │   ├── worker.uc            # 单线并发探测/认证/自愈执行器
         │   └── daemon.uc            # 事件驱动并行守护进程
         ├── libexec/rpcd/luci.campusnet
+        ├── share/landrop/           # LanDrop 运行文件（landrop.uc + index.html）
         ├── share/luci/menu.d/luci-app-campusnet.json
         ├── share/rpcd/acl.d/luci-app-campusnet.json
         └── www/luci-static/resources/view/campusnet/
@@ -171,7 +180,7 @@ done
 ```sh
 sh tools/pack-v3-on-router.sh
 # 上传到路由器后安装：
-apk add --allow-untrusted /tmp/luci-app-campusnet-ax6000-3.0.1-r1-v3.apk
+apk add --allow-untrusted /tmp/luci-app-campusnet-ax6000-3.0.4-r1-v3.apk
 /etc/init.d/rpcd restart
 /etc/init.d/campusnet enable && /etc/init.d/campusnet restart
 ```
@@ -182,6 +191,7 @@ apk add --allow-untrusted /tmp/luci-app-campusnet-ax6000-3.0.1-r1-v3.apk
 2. 在 **线路与认证** 中编辑主口 `wan`，填写归属人、学号/账号、运营商、终端类型与密码；
 3. 点击 **＋ 新增虚拟线路**（或先在概览页对已有账号点击 **+ 配对手机 / + 配对电脑** 一键复用密码创建配套线）；
 4. 如需自动负载均衡与队列控制，进入 **高级设置** 开启「启用流控模块」并点击「保存并应用」。
+5. 可选：启用 LanDrop 文件快传：`/etc/init.d/landrop enable && /etc/init.d/landrop start`，然后浏览器访问 `http://192.168.1.1:8088`（共享目录 `/mnt/mmcblk0p7/share`）。
 
 ---
 
