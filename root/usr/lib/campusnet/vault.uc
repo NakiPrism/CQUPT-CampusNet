@@ -6,8 +6,12 @@ import { PRIVATE_DIR, SECRET_DIR, ensure_dir, exec_cmd, shell_quote, is_safe_ifa
 
 const MASTER_KEY = PRIVATE_DIR + '/master.key';
 
+let openssl_cached = null;
+
 function has_openssl() {
-	return exec_cmd('command -v openssl').rc == 0;
+	if (openssl_cached != null) return openssl_cached;
+	openssl_cached = !!(fs.stat('/usr/bin/openssl') || exec_cmd('command -v openssl').rc == 0);
+	return openssl_cached;
 }
 
 function ensure_key() {

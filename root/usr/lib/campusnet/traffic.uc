@@ -206,7 +206,18 @@ function reset_all(globals) {
 	reset_cake(base_dev);
 }
 
-function apply_cake_for_line(idx, iface, base_dev, dev, ip, down_mbit, up_mbit, diffserv, rtt) {
+function list_cake_devs() {
+	let r = exec_cmd('tc qdisc show');
+	if (r.rc != 0) return null;
+	let map = {};
+	for (let row in split(to_str(r.raw_out), '\n')) {
+		let m = match(row, /^qdisc cake [^ ]+ dev ([^ ]+) /);
+		if (m) map[m[1]] = true;
+	}
+	return map;
+}
+
+function apply_cake_for_line(idx, iface, base_dev, dev, ip, down_mbit, up_mbit, diffserv, rtt, cake_devs) {
 	let ds = diffserv || 'diffserv4';
 	let target_rtt = index(['30ms', '50ms', '100ms'], rtt) >= 0 ? rtt : '30ms';
 	let ifb = IFB_PREFIX + to_str(idx);
@@ -218,13 +229,18 @@ function apply_cake_for_line(idx, iface, base_dev, dev, ip, down_mbit, up_mbit, 
 		// The signature files alone cannot prove the kernel queues survived (manual tc
 		// flush, interface recreation, ...). Verify the actual qdiscs before skipping.
 		let q_ok = true;
-		if (down_mbit > 0) {
-			let q = exec_cmd('tc qdisc show dev ' + shell_quote(ifb));
-			if (q.rc != 0 || !match(q.out, /qdisc cake /)) q_ok = false;
-		}
-		if (q_ok && up_mbit > 0 && is_safe_dev(dev)) {
-			let q = exec_cmd('tc qdisc show dev ' + shell_quote(dev));
-			if (q.rc != 0 || !match(q.out, /qdisc cake /)) q_ok = false;
+		if (cake_devs != null) {
+			if (down_mbit > 0 && !cake_devs[ifb]) q_ok = false;
+			if (q_ok && up_mbit > 0 && is_safe_dev(dev) && !cake_devs[dev]) q_ok = false;
+		} else {
+			if (down_mbit > 0) {
+				let q = exec_cmd('tc qdisc show dev ' + shell_quote(ifb));
+				if (q.rc != 0 || !match(q.out, /qdisc cake /)) q_ok = false;
+			}
+			if (q_ok && up_mbit > 0 && is_safe_dev(dev)) {
+				let q = exec_cmd('tc qdisc show dev ' + shell_quote(dev));
+				if (q.rc != 0 || !match(q.out, /qdisc cake /)) q_ok = false;
+			}
 		}
 		if (q_ok) return;
 	}
@@ -377,6 +393,7 @@ function sync_traffic(cfg) {
 		}
 		if (total_up > 2400) total_up = 2400;
 
+		let cake_devs = list_cake_devs();
 		for (let i = 0; i < length(members); i++) {
 			let m = members[i];
 			let l = by_iface[m.iface];
@@ -386,7 +403,7 @@ function sync_traffic(cfg) {
 			let up = l ? l.up_mbit : globals.default_up_mbit;
 			// Parent physical NIC carries egress of all MACVLAN children too; never cap it to a single line!
 			let eff_up = (rt.dev == base_dev && length(members) > 1 && total_up > up) ? total_up : up;
-			apply_cake_for_line(i, m.iface, base_dev, rt.dev, rt.ip, down, eff_up, globals.cake_diffserv, globals.cake_rtt);
+			apply_cake_for_line(i, m.iface, base_dev, rt.dev, rt.ip, down, eff_up, globals.cake_diffserv, globals.cake_rtt, cake_devs);
 			active_idx[to_str(i)] = true;
 		}
 		for (let i = 0; i < 20; i++) {

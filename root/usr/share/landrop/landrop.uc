@@ -657,12 +657,7 @@ function handle_request(sock) {
 	}
 
 	if (p == '/api/clip' && req.method == 'GET') {
-		let items = [];
-		if (clip_lock()) {
-			items = read_clips();
-			clip_unlock();
-		}
-		send_json(sock, 200, { ok: true, items });
+		send_json(sock, 200, { ok: true, items: read_clips() });
 		return;
 	}
 
@@ -676,44 +671,65 @@ function handle_request(sock) {
 			send_json(sock, 500, { ok: false, error: '快传记录繁忙，请稍后重试' });
 			return;
 		}
-		let clips = read_clips();
-		if (body.action == 'delete' && body.id != null) {
-			let next = filter(clips, (c) => c.id != body.id);
-			write_clips(next);
+		try {
+			let clips = read_clips();
+			if (body.action == 'delete' && body.id != null) {
+				let next = filter(clips, (c) => c.id != body.id);
+				write_clips(next);
+				clip_unlock();
+				send_json(sock, 200, { ok: true, items: next });
+				return;
+			}
+			if (body.action == 'clear') {
+				write_clips([]);
+				clip_unlock();
+				send_json(sock, 200, { ok: true, items: [] });
+				return;
+			}
+			let text = to_str(body.text || '');
+			if (!trim(text)) {
+				clip_unlock();
+				send_json(sock, 400, { ok: false, error: '内容不能为空' });
+				return;
+			}
+			let item = {
+				id: sprintf('%d_%s', time(), rand_hex(3)),
+				text: substr(text, 0, 65536),
+				ts: time(),
+				sender: req.headers['x-sender'] || '',
+			};
+			unshift(clips, item);
+			if (length(clips) > MAX_CLIPS) clips = slice(clips, 0, MAX_CLIPS);
+			write_clips(clips);
 			clip_unlock();
-			send_json(sock, 200, { ok: true, items: next });
+			send_json(sock, 200, { ok: true, items: clips });
+			return;
+		} catch (e) {
+			clip_unlock();
+			send_json(sock, 500, { ok: false, error: to_str(e) });
 			return;
 		}
-		if (body.action == 'clear') {
-			write_clips([]);
-			clip_unlock();
-			send_json(sock, 200, { ok: true, items: [] });
-			return;
-		}
-		let text = to_str(body.text || '');
-		if (!trim(text)) {
-			clip_unlock();
-			send_json(sock, 400, { ok: false, error: '内容不能为空' });
-			return;
-		}
-		let item = {
-			id: sprintf('%d_%s', time(), rand_hex(3)),
-			text: substr(text, 0, 65536),
-			ts: time(),
-			sender: req.headers['x-sender'] || '',
-		};
-		unshift(clips, item);
-		if (length(clips) > MAX_CLIPS) clips = slice(clips, 0, MAX_CLIPS);
-		write_clips(clips);
-		clip_unlock();
-		send_json(sock, 200, { ok: true, items: clips });
-		return;
 	}
 
 	send_json(sock, 404, { ok: false, error: 'Not Found' });
 }
 
+function cleanup_stale_parts(max_age_sec) {
+	let entries = fs.lsdir(SHARE_ROOT);
+	if (type(entries) != 'array') return;
+	let cutoff = time() - (max_age_sec || 21600);
+	for (let name in entries) {
+		if (substr(name, 0, 14) != '.landrop_part_') continue;
+		let full = SHARE_ROOT + '/' + name;
+		let st = fs.lstat(full);
+		if (st && st.type == 'file' && (st.mtime || 0) < cutoff) {
+			fs.unlink(full);
+		}
+	}
+}
+
 ensure_dir(SHARE_ROOT);
+cleanup_stale_parts(21600);
 
 let server = socket.create(socket.AF_INET, socket.SOCK_STREAM);
 if (!server) {

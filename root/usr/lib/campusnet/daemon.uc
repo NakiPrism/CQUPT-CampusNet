@@ -123,8 +123,10 @@ function save_snapshot() {
 }
 
 function drain_events() {
-	let raw = fs.readfile(EVENTS_FILE);
-	fs.unlink(EVENTS_FILE);
+	let draining = EVENTS_FILE + '.draining';
+	if (!fs.rename(EVENTS_FILE, draining)) return [];
+	let raw = fs.readfile(draining);
+	fs.unlink(draining);
 	if (!raw) return [];
 	let set = {};
 	for (let row in split(raw, '\n')) {

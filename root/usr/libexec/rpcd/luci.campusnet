@@ -72,6 +72,11 @@ function build_account_summary(rows) {
 	return list;
 }
 
+function is_daemon_running() {
+	let pid = trim(fs.readfile(PID_FILE) || '');
+	return !!(pid && match(pid, /^[0-9]+$/) && fs.stat('/proc/' + pid));
+}
+
 function build_status() {
 	let cfg = load_config();
 	let snap = parse_json_safe(fs.readfile(STATE_FILE) || '') || { lines: {}, traffic: {} };
@@ -122,8 +127,8 @@ function build_status() {
 			carrier: rt.carrier,
 			up: rt.up,
 			uptime: rt.uptime || 0,
-			rx_bytes: rt.rx_bytes || 0,
-			tx_bytes: rt.tx_bytes || 0,
+			rx_bytes: (st.rx_bytes != null) ? st.rx_bytes : (rt.rx_bytes || 0),
+			tx_bytes: (st.tx_bytes != null) ? st.tx_bytes : (rt.tx_bytes || 0),
 			rx_mbps,
 			tx_mbps,
 			rtt_ms: st.rtt_ms || q4.latency_ms || 0,
@@ -160,7 +165,7 @@ function build_status() {
 		accounts: build_account_summary(rows),
 		lines: rows,
 		sys_ifaces: list_system_ifaces(),
-		daemon_running: !!fs.stat(PID_FILE),
+		daemon_running: is_daemon_running(),
 		ts: time(),
 	};
 }

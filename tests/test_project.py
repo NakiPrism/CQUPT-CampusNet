@@ -1,10 +1,10 @@
-"""Offline verification suite for campusnet-ax6000 v3.0.5."""
+"""Offline verification suite for campusnet-ax6000 v3.0.6."""
 import base64, hashlib, io, json, re, tarfile, zlib
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
-EXPECTED_VERSION = '3.0.5'
-EXPECTED_PKGVER = '3.0.5-r1'
+EXPECTED_VERSION = '3.0.6'
+EXPECTED_PKGVER = '3.0.6-r1'
 
 
 def xor_hex(s, key=0x29):
@@ -18,8 +18,8 @@ def test_version_consistency():
     makefile = (ROOT / 'Makefile').read_text(encoding='utf-8')
     assert f"const VERSION = '{EXPECTED_VERSION}';" in common
     assert f"PKG_VERSION = '{EXPECTED_PKGVER}'" in build_txt
-    assert f'VER={EXPECTED_PKGVER}' in pack_v3
-    assert f'luci-app-campusnet-ax6000-{EXPECTED_PKGVER}-v3.apk' in pack_v3
+    assert 'VER=$(awk -F\':=\' \'/^PKG_VERSION:=/{v=$2} /^PKG_RELEASE:=/{r=$2} END{print v "-r" r}\' "$ROOT/Makefile")' in pack_v3
+    assert 'luci-app-campusnet-ax6000-${VER}-v3.apk' in pack_v3
     assert f'PKG_VERSION:={EXPECTED_VERSION}' in makefile
     assert 'PKG_RELEASE:=1' in makefile
 
@@ -348,6 +348,41 @@ def test_landrop_package_sync_and_hardening():
     assert 'procd_set_param command "$PROG" "$SCRIPT"' in init
 
 
+def test_v306_code_and_packaging_hardening():
+    rpcd = (ROOT / 'root/usr/libexec/rpcd/luci.campusnet').read_text(encoding='utf-8')
+    assert 'function is_daemon_running()' in rpcd
+    assert "fs.stat('/proc/' + pid)" in rpcd
+    assert 'daemon_running: is_daemon_running(),' in rpcd
+    assert 'rx_bytes: (st.rx_bytes != null) ? st.rx_bytes : (rt.rx_bytes || 0),' in rpcd
+    assert 'tx_bytes: (st.tx_bytes != null) ? st.tx_bytes : (rt.tx_bytes || 0),' in rpcd
+
+    dm = (ROOT / 'root/usr/lib/campusnet/daemon.uc').read_text(encoding='utf-8')
+    assert "let draining = EVENTS_FILE + '.draining';" in dm
+    assert 'if (!fs.rename(EVENTS_FILE, draining)) return [];' in dm
+
+    tr = (ROOT / 'root/usr/lib/campusnet/traffic.uc').read_text(encoding='utf-8')
+    assert 'function list_cake_devs()' in tr
+    assert 'let cake_devs = list_cake_devs();' in tr
+
+    vt = (ROOT / 'root/usr/lib/campusnet/vault.uc').read_text(encoding='utf-8')
+    assert 'let openssl_cached = null;' in vt
+    assert "fs.stat('/usr/bin/openssl')" in vt
+
+    ld = (ROOT / 'tools/landrop/landrop.uc').read_text(encoding='utf-8')
+    assert 'send_json(sock, 200, { ok: true, items: read_clips() });' in ld
+    assert 'function cleanup_stale_parts(max_age_sec)' in ld
+    assert 'cleanup_stale_parts(21600);' in ld
+
+    mk = (ROOT / 'Makefile').read_text(encoding='utf-8')
+    assert '/etc/init.d/landrop restart' in mk and '/etc/init.d/landrop stop' in mk
+
+    pack_v3 = (ROOT / 'tools/pack-v3-on-router.sh').read_text(encoding='utf-8')
+    assert '--script "post-install:$SCRIPTS/post-install"' in pack_v3
+    assert '--script "post-upgrade:$SCRIPTS/post-upgrade"' in pack_v3
+    assert '--script "pre-deinstall:$SCRIPTS/pre-deinstall"' in pack_v3
+    assert '/etc/init.d/landrop restart' in pack_v3 and '/etc/init.d/landrop stop' in pack_v3
+
+
 if __name__ == '__main__':
     for fn in (
         test_version_consistency,
@@ -364,6 +399,7 @@ if __name__ == '__main__':
         test_ipv6_track_targets_reachable_defaults,
         test_parent_counter_normalization,
         test_landrop_package_sync_and_hardening,
+        test_v306_code_and_packaging_hardening,
     ):
         fn()
         print('PASS', fn.__name__)

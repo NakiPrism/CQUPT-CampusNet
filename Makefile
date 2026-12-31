@@ -1,7 +1,7 @@
 include $(TOPDIR)/rules.mk
 
 PKG_NAME:=luci-app-campusnet-ax6000
-PKG_VERSION:=3.0.5
+PKG_VERSION:=3.0.6
 PKG_RELEASE:=1
 
 PKG_LICENSE:=MIT
@@ -62,6 +62,9 @@ rm -f /tmp/luci-indexcache /tmp/luci-indexcache.*.json
 if /etc/init.d/campusnet enabled 2>/dev/null; then
 	/etc/init.d/campusnet restart 2>/dev/null || true
 fi
+if /etc/init.d/landrop enabled 2>/dev/null; then
+	/etc/init.d/landrop restart 2>/dev/null || true
+fi
 exit 0
 endef
 
@@ -69,6 +72,7 @@ define Package/luci-app-campusnet-ax6000/prerm
 #!/bin/sh
 [ -n "$${IPKG_INSTROOT}" ] && exit 0
 /etc/init.d/campusnet stop 2>/dev/null || true
+/etc/init.d/landrop stop 2>/dev/null || true
 exit 0
 endef
 
