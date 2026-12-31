@@ -8,13 +8,13 @@ import {
 	resolve_iface_runtime, discover_base_device, full_account, find_slot_conflict,
 	rtnl_ipv4_rules, read_mwan3track_info,
 	is_safe_iface, is_valid_ipv4, is_valid_mac, try_lock, release_lock,
-	atomic_write, exec_cmd, shell_quote, read_logs, log_msg, rand_int
+	atomic_write, exec_cmd, shell_quote, read_logs, log_msg, rand_int, delete_portal_rule
 } from '/usr/lib/campusnet/common.uc';
 import { set_secret, get_secret, has_secret, delete_secret, copy_secret } from '/usr/lib/campusnet/vault.uc';
 import { check_status, login, logout } from '/usr/lib/campusnet/portal.uc';
 import { query_online_sessions, kick_conflicting_sessions } from '/usr/lib/campusnet/selfservice.uc';
 import {
-	add_virtual_line, delete_virtual_line, set_line_mac, import_existing_lines,
+	add_virtual_line, delete_virtual_line, line_mac_supported, set_line_mac, import_existing_lines,
 	list_mwan3_status, list_system_ifaces
 } from '/usr/lib/campusnet/network.uc';
 import { detect_mwan3_table, sync_traffic, check_flow_offloading, get_cake_stats } from '/usr/lib/campusnet/traffic.uc';
@@ -386,6 +386,29 @@ if (method == 'status' || method == 'lines') {
 	notify_daemon('HUP');
 	reply({ ok: true, imported, count: length(imported) });
 } else if (method == 'save_global') {
+	// Validate numeric options before persisting anything: an out-of-range value
+	// such as a negative check_interval would make daemon.uc run full cycles every tick.
+	let ranges = [
+		[ 'portal_port', 1, 65535, '门户端口' ],
+		[ 'logout_port', 1, 65535, '注销端口' ],
+		[ 'default_down_mbit', 1, 10000, '默认下行带宽' ],
+		[ 'default_up_mbit', 1, 10000, '默认上行带宽' ],
+		[ 'check_interval', 10, 3600, '巡检周期' ],
+		[ 'max_parallel', 1, 8, '并发探测线程数' ],
+		[ 'jitter_max', 0, 120, '错峰抖动上限' ],
+		[ 'fail_threshold', 1, 10, '掉线确认阈值' ],
+		[ 'max_backoff', 15, 3600, '最大退避时间' ],
+	];
+	for (let r in ranges) {
+		let v = args[r[0]];
+		if (v != null) {
+			let n = int(v);
+			if (n != n || n < r[1] || n > r[2]) {
+				reply({ ok: false, error: sprintf('%s需为 %d–%d 之间的整数', r[3], r[1], r[2]) });
+				exit(0);
+			}
+		}
+	}
 	let ctx = cursor();
 	if (args.portal != null && is_valid_ipv4(args.portal)) ctx.set('campusnet', 'main', 'portal', args.portal);
 	if (args.portal_port != null) ctx.set('campusnet', 'main', 'portal_port', to_str(int(args.portal_port)));
@@ -444,6 +467,17 @@ if (method == 'status' || method == 'lines') {
 		reply({ ok: false, error: sprintf('重复占用冲突: 账号 %s 的「%s」名额已被线路 %s 占用（学校限制每人 1 手机 + 1 电脑）', full_account(next_acc, next_isp), label, conflict.iface) });
 		exit(0);
 	}
+	let new_mac = args.mac != null ? trim(to_str(args.mac)) : '';
+	if (new_mac) {
+		if (!is_valid_mac(new_mac)) {
+			reply({ ok: false, error: 'MAC 地址格式无效' });
+			exit(0);
+		}
+		if (!line_mac_supported(iface)) {
+			reply({ ok: false, error: '该线路使用物理接口，不支持通过本插件修改 MAC（仅本插件创建的 MACVLAN 虚拟线路支持）' });
+			exit(0);
+		}
+	}
 
 	let ctx = cursor();
 	if (!ctx.get('campusnet', iface)) {
@@ -462,12 +496,11 @@ if (method == 'status' || method == 'lines') {
 	if (args.up_mbit != null) ctx.set('campusnet', iface, 'up_mbit', args.up_mbit > 0 ? to_str(int(args.up_mbit)) : '');
 	ctx.commit('campusnet');
 
-	if (args.mac != null && length(trim(args.mac)) > 0) {
-		if (!is_valid_mac(trim(args.mac))) {
-			reply({ ok: false, error: 'MAC 地址格式无效' });
+	if (new_mac) {
+		if (!set_line_mac(iface, new_mac)) {
+			reply({ ok: false, error: 'MAC 保存失败' });
 			exit(0);
 		}
-		set_line_mac(iface, trim(args.mac));
 	}
 	if (args.password != null && length(args.password) > 0) {
 		if (!set_secret(iface, args.password)) {
@@ -775,25 +808,27 @@ if (method == 'status' || method == 'lines') {
 	}
 	let resp = null;
 	try {
-		exec_cmd('ip -4 rule del pref 951');
-		let add = exec_cmd(sprintf('ip -4 rule add pref 951 from %s/32 to %s/32 iif br-lan lookup %s', client, cfg.globals.portal, tbl));
-		if (add.rc != 0) {
-			resp = { ok: false, error: '添加临时门户路由规则失败' };
+		if (!delete_portal_rule()) {
+			resp = { ok: false, error: '清理旧的门户选路规则失败' };
 		} else {
-			let expires = time() + 1200;
-			let token = sprintf('%x%x%x', time(), rand_int(0x7fffffff), rand_int(0x7fffffff));
-			atomic_write(PORTAL_RULE_FILE, sprintf('%J\n', { client, iface, table: tbl, portal: cfg.globals.portal, expires, token }), 0o600);
-			// Independent expiry fallback: still runs even if the daemon is stopped/crashed.
-			try {
-				exec_cmd('(sleep 1200; /usr/bin/ucode ' + shell_quote(PORTAL_CLEANUP_BIN) + ' ' + shell_quote(token) + ') </dev/null >/dev/null 2>&1 &');
-			} catch (e) {}
-			resp = { ok: true, table: tbl, portal: cfg.globals.portal, expires };
+			let add = exec_cmd(sprintf('ip -4 rule add pref 951 from %s/32 to %s/32 iif br-lan lookup %s', client, cfg.globals.portal, tbl));
+			if (add.rc != 0) {
+				resp = { ok: false, error: '添加临时门户路由规则失败' };
+			} else {
+				let expires = time() + 1200;
+				let token = sprintf('%x%x%x', time(), rand_int(0x7fffffff), rand_int(0x7fffffff));
+				atomic_write(PORTAL_RULE_FILE, sprintf('%J\n', { client, iface, table: tbl, portal: cfg.globals.portal, expires, token }), 0o600);
+				// Independent expiry fallback: still runs even if the daemon is stopped/crashed.
+				try {
+					exec_cmd('(sleep 1200; /usr/bin/ucode ' + shell_quote(PORTAL_CLEANUP_BIN) + ' ' + shell_quote(token) + ') </dev/null >/dev/null 2>&1 &');
+				} catch (e) {}
+				resp = { ok: true, table: tbl, portal: cfg.globals.portal, expires };
+			}
 		}
 	} catch (e) {
 		// Never leave an untracked pref 951 rule behind if writing the expiry file failed.
 		try {
-			exec_cmd('ip -4 rule del pref 951');
-			fs.unlink(PORTAL_RULE_FILE);
+			if (delete_portal_rule()) fs.unlink(PORTAL_RULE_FILE);
 		} catch (e2) {}
 		resp = { ok: false, error: '更新临时门户路由规则异常: ' + to_str(e) };
 	}
@@ -807,9 +842,12 @@ if (method == 'status' || method == 'lines') {
 	}
 	let resp = null;
 	try {
-		exec_cmd('ip -4 rule del pref 951');
-		fs.unlink(PORTAL_RULE_FILE);
-		resp = { ok: true };
+		if (delete_portal_rule()) {
+			fs.unlink(PORTAL_RULE_FILE);
+			resp = { ok: true };
+		} else {
+			resp = { ok: false, error: '删除门户选路规则失败，请稍后重试' };
+		}
 	} catch (e) {
 		resp = { ok: false, error: '清理门户选路异常: ' + to_str(e) };
 	}

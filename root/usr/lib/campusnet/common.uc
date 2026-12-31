@@ -4,7 +4,7 @@ import { cursor } from 'uci';
 import * as ubus from 'ubus';
 import * as rtnl from 'rtnl';
 
-const VERSION = '3.0.7';
+const VERSION = '3.0.8';
 const MWAN3TRACK_DIR = '/var/run/mwan3track';
 const RUN_DIR = '/var/run/campusnet';
 const STATE_FILE = '/var/run/campusnet/state.json';
@@ -85,6 +85,28 @@ function atomic_write(path, content, mode) {
 	fs.writefile(tmp, content);
 	if (mode != null) fs.chmod(tmp, mode);
 	fs.rename(tmp, path);
+}
+
+// Delete the temporary portal policy rule (pref 951) and confirm it is really gone.
+// Returns true only when the rule is verified absent, so callers may then drop
+// portal_select.json; on failure the tracking file is kept for a later retry.
+function delete_portal_rule() {
+	for (let i = 0; i < 4; i++) {
+		let r = exec_cmd('ip -4 rule del pref 951');
+		if (r.rc != 0) break;
+	}
+	let chk = exec_cmd('ip -4 rule show pref 951');
+	if (chk.rc != 0) return false;
+	return !match(to_str(chk.raw_out), /(^|\n)[ \t]*951:/);
+}
+
+function clamp_int(v, def, lo, hi) {
+	if (v == null || v === '') return def;
+	let n = int(v);
+	if (n != n) return def;
+	if (n < lo) n = lo;
+	if (n > hi) n = hi;
+	return n;
 }
 
 // Per-interface non-blocking lock directory (POSIX atomic mkdir, safe across ucode processes).
@@ -286,8 +308,8 @@ function load_config() {
 	let globals = {
 		enabled: g.enabled != '0',
 		portal: g.portal || '192.168.200.2',
-		portal_port: int(g.portal_port || 803),
-		logout_port: int(g.logout_port || 801),
+		portal_port: clamp_int(g.portal_port, 803, 1, 65535),
+		logout_port: clamp_int(g.logout_port, 801, 1, 65535),
 		self_service_url: g.self_service_url || 'https://202.202.32.120:8443/Self',
 		auto_kick_conflict: g.auto_kick_conflict == '1',
 		auth_protocol: g.auth_protocol || 'portal_xor',
@@ -309,15 +331,15 @@ function load_config() {
 		cake_diffserv: index([ 'diffserv4', 'besteffort', 'diffserv3' ], g.cake_diffserv) >= 0 ? g.cake_diffserv : 'diffserv4',
 		cake_rtt: index([ '30ms', '50ms', '100ms' ], g.cake_rtt) >= 0 ? g.cake_rtt : '30ms',
 		ipv6_multiwan: g.ipv6_multiwan != '0',
-		default_down_mbit: int(g.default_down_mbit || 50),
-		default_up_mbit: int(g.default_up_mbit || 50),
-		check_interval: int(g.check_interval || 60),
-		max_parallel: int(g.max_parallel || 4),
+		default_down_mbit: clamp_int(g.default_down_mbit, 50, 1, 10000),
+		default_up_mbit: clamp_int(g.default_up_mbit, 50, 1, 10000),
+		check_interval: clamp_int(g.check_interval, 60, 10, 3600),
+		max_parallel: clamp_int(g.max_parallel, 4, 1, 8),
 		auto_dhcp_recover: g.auto_dhcp_recover != '0',
-		jitter_max: int(g.jitter_max || 12),
-		fail_threshold: int(g.fail_threshold || 2),
-		max_backoff: int(g.max_backoff || 300),
-		request_timeout: int(g.request_timeout || 8),
+		jitter_max: clamp_int(g.jitter_max, 12, 0, 120),
+		fail_threshold: clamp_int(g.fail_threshold, 2, 1, 10),
+		max_backoff: clamp_int(g.max_backoff, 300, 15, 3600),
+		request_timeout: clamp_int(g.request_timeout, 8, 2, 60),
 		require_https: g.require_https != '0',
 	};
 
@@ -545,7 +567,7 @@ export {
 	VERSION, MWAN3TRACK_DIR, RUN_DIR, STATE_FILE, LOG_FILE, PID_FILE, EVENTS_FILE,
 	PRIVATE_DIR, SECRET_DIR, XOR_KEY, LOCK_STALE_SEC,
 	to_str, rand_int, self_pid, shell_quote, curl_escape, ensure_dir, exec_cmd,
-	atomic_write, try_lock, touch_lock, release_lock, b64_encode, b64_decode,
+	atomic_write, delete_portal_rule, clamp_int, try_lock, touch_lock, release_lock, b64_encode, b64_decode,
 	xor_hex_encode, xor_hex_decode, urlencode, is_valid_ipv4,
 	is_safe_iface, is_safe_dev, is_valid_mac, normalize_mac_colon,
 	normalize_mac_raw, full_account, parse_json_safe, find_slot_conflict,

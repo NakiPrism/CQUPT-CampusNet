@@ -163,20 +163,27 @@ function gen_mac() {
 	return sprintf('02:ca:%02x:%02x:%02x:%02x', rand_int(256), rand_int(256), rand_int(256), rand_int(256));
 }
 
+// Only MACVLAN devices created by this plugin have a `cn_<dev>` device section.
+// Physical WAN / imported legacy interfaces cannot be relocked through it.
+function line_mac_supported(iface) {
+	if (!is_safe_iface(iface)) return false;
+	let ctx = cursor();
+	let dev = ctx.get('network', iface, 'device') || '';
+	if (!dev || !is_safe_dev(dev)) return false;
+	return ctx.get('network', 'cn_' + dev) == 'device';
+}
+
 function set_line_mac(iface, mac) {
 	if (!is_safe_iface(iface) || !is_valid_mac(mac)) return false;
+	if (!line_mac_supported(iface)) return false;
 	let norm = normalize_mac_colon(mac);
 	let ctx = cursor();
 	let dev = ctx.get('network', iface, 'device') || '';
-	if (!dev) return false;
 	let dev_sec = 'cn_' + dev;
-	if (ctx.get('network', dev_sec) == 'device') {
-		ctx.set('network', dev_sec, 'macaddr', norm);
-		ctx.commit('network');
-		exec_cmd('ubus call network reload');
-		return true;
-	}
-	return false;
+	ctx.set('network', dev_sec, 'macaddr', norm);
+	ctx.commit('network');
+	exec_cmd('ubus call network reload');
+	return true;
 }
 
 function add_virtual_line(globals, opts) {
@@ -490,7 +497,7 @@ function list_system_ifaces() {
 }
 
 export {
-	find_default_rule, next_free_slot, gen_mac, set_line_mac,
+	find_default_rule, next_free_slot, gen_mac, line_mac_supported, set_line_mac,
 	add_virtual_line, delete_virtual_line, import_existing_lines,
 	list_mwan3_status, list_system_ifaces
 };

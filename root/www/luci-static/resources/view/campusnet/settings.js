@@ -37,8 +37,8 @@ return view.extend({
 		var enabled = E('input', { type: 'checkbox', checked: g.enabled ? '' : null });
 		var reqHttps = E('input', { type: 'checkbox', checked: g.require_https ? '' : null });
 		var portal = E('input', { type: 'text', class: 'cbi-input-text', value: g.portal || '192.168.200.2' });
-		var pport = E('input', { type: 'number', class: 'cbi-input-text', value: g.portal_port || 803 });
-		var lport = E('input', { type: 'number', class: 'cbi-input-text', value: g.logout_port || 801 });
+		var pport = E('input', { type: 'number', class: 'cbi-input-text', min: 1, max: 65535, value: g.portal_port || 803 });
+		var lport = E('input', { type: 'number', class: 'cbi-input-text', min: 1, max: 65535, value: g.logout_port || 801 });
 		var selfUrl = E('input', { type: 'text', class: 'cbi-input-text', value: g.self_service_url || 'https://202.202.32.120:8443/Self' });
 		var autoKick = E('input', { type: 'checkbox', checked: g.auto_kick_conflict ? '' : null });
 		var proto = E('select', { class: 'cbi-input-select' }, [
@@ -73,15 +73,15 @@ return view.extend({
 			['100ms', '100ms（默认广域网）'],
 		].map(function (o) { return E('option', { value: o[0], selected: o[0] === (g.cake_rtt || '30ms') ? '' : null }, o[1]); }));
 		var ipv6Mw = E('input', { type: 'checkbox', checked: g.ipv6_multiwan !== false ? '' : null });
-		var downM = E('input', { type: 'number', class: 'cbi-input-text', value: g.default_down_mbit || 50 });
-		var upM = E('input', { type: 'number', class: 'cbi-input-text', value: g.default_up_mbit || 50 });
+		var downM = E('input', { type: 'number', class: 'cbi-input-text', min: 1, max: 10000, value: g.default_down_mbit || 50 });
+		var upM = E('input', { type: 'number', class: 'cbi-input-text', min: 1, max: 10000, value: g.default_up_mbit || 50 });
 
-		var interval = E('input', { type: 'number', class: 'cbi-input-text', value: g.check_interval || 60 });
-		var maxPar = E('input', { type: 'number', class: 'cbi-input-text', value: g.max_parallel || 4 });
+		var interval = E('input', { type: 'number', class: 'cbi-input-text', min: 10, max: 3600, value: g.check_interval || 60 });
+		var maxPar = E('input', { type: 'number', class: 'cbi-input-text', min: 1, max: 8, value: g.max_parallel || 4 });
 		var autoDhcp = E('input', { type: 'checkbox', checked: g.auto_dhcp_recover ? '' : null });
-		var jitter = E('input', { type: 'number', class: 'cbi-input-text', value: g.jitter_max || 12 });
-		var failTh = E('input', { type: 'number', class: 'cbi-input-text', value: g.fail_threshold || 2 });
-		var backoff = E('input', { type: 'number', class: 'cbi-input-text', value: g.max_backoff || 300 });
+		var jitter = E('input', { type: 'number', class: 'cbi-input-text', min: 0, max: 120, value: g.jitter_max != null ? g.jitter_max : 12 });
+		var failTh = E('input', { type: 'number', class: 'cbi-input-text', min: 1, max: 10, value: g.fail_threshold || 2 });
+		var backoff = E('input', { type: 'number', class: 'cbi-input-text', min: 15, max: 3600, value: g.max_backoff || 300 });
 
 		var diagBox = E('div', { style: 'margin-top:10px' });
 
@@ -131,11 +131,15 @@ return view.extend({
 								!!tEnabled.checked, bMode.value, !!cakeEn.checked, cakeDs.value, cakeRtt.value, !!ipv6Mw.checked,
 								parseInt(downM.value, 10) || 50, parseInt(upM.value, 10) || 50,
 								parseInt(interval.value, 10) || 60, parseInt(maxPar.value, 10) || 4,
-								!!autoDhcp.checked, parseInt(jitter.value, 10) || 12,
+								!!autoDhcp.checked, isNaN(parseInt(jitter.value, 10)) ? 12 : parseInt(jitter.value, 10),
 								parseInt(failTh.value, 10) || 2, parseInt(backoff.value, 10) || 300,
 								!!reqHttps.checked, !!enabled.checked
 							).then(function (r) {
-								ui.addNotification(null, E('p', r && r.ok ? '设置已保存并同步' : '保存失败'));
+								if (r && r.ok) {
+									ui.addNotification(null, E('p', '设置已保存并同步'));
+								} else {
+									ui.addNotification(null, E('p', '保存失败: ' + (r && r.error ? r.error : '未知错误')), 'error');
+								}
 							});
 						}
 					}, '保存并应用')

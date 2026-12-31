@@ -8,7 +8,7 @@ import * as uloop from 'uloop';
 import {
 	VERSION, RUN_DIR, STATE_FILE, PID_FILE, EVENTS_FILE, to_str, self_pid,
 	ensure_dir, atomic_write, load_config, parse_json_safe, resolve_iface_runtime,
-	read_net_bytes, discover_base_device, exec_cmd, shell_quote, log_msg,
+	read_net_bytes, discover_base_device, shell_quote, log_msg, delete_portal_rule,
 	try_lock, release_lock
 } from './common.uc';
 import { sync_traffic, reset_all, check_flow_offloading } from './traffic.uc';
@@ -291,8 +291,11 @@ function cleanup_expired_portal_rule() {
 		raw = fs.readfile(PORTAL_RULE_FILE);
 		s = raw ? parse_json_safe(raw) : null;
 		if (s && s.expires && time() >= s.expires) {
-			exec_cmd('ip -4 rule del pref 951');
-			fs.unlink(PORTAL_RULE_FILE);
+			if (delete_portal_rule()) {
+				fs.unlink(PORTAL_RULE_FILE);
+			} else {
+				log_msg('warn', '删除过期门户选路规则失败，保留 portal_select.json 以便重试');
+			}
 		}
 	} catch (e) {
 		log_msg('warn', '清理过期门户选路规则异常: ' + to_str(e));

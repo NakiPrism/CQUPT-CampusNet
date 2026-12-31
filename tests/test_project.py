@@ -1,10 +1,10 @@
-"""Offline verification suite for campusnet-ax6000 v3.0.7."""
+"""Offline verification suite for campusnet-ax6000 v3.0.8."""
 import base64, hashlib, io, json, re, tarfile, zlib
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
-EXPECTED_VERSION = '3.0.7'
-EXPECTED_PKGVER = '3.0.7-r1'
+EXPECTED_VERSION = '3.0.8'
+EXPECTED_PKGVER = '3.0.8-r1'
 
 
 def xor_hex(s, key=0x29):
@@ -428,7 +428,7 @@ def test_v307_runtime_and_security_hardening():
     assert 'function wait_until_expiry()' in pc
     assert 'lk = try_lock(PORTAL_LOCK_NAME);' in pc
     assert "s.token == token && s.expires && time() >= s.expires" in pc
-    assert "exec_cmd('ip -4 rule del pref 951');" in pc
+    assert 'if (delete_portal_rule()) {' in pc
     assert 'release_lock(lk);' in pc
 
     ov = (ROOT / 'root/www/luci-static/resources/view/campusnet/overview.js').read_text(encoding='utf-8')
@@ -438,6 +438,64 @@ def test_v307_runtime_and_security_hardening():
     assert 'socket.SO_RCVTIMEO, 30' in ld
     assert 'function cleanup_stale_parts_dir(dir, cutoff, depth)' in ld
     assert ld.count('X-Content-Type-Options: nosniff') >= 2
+
+
+def test_v308_input_and_rule_verification():
+    cm = (ROOT / 'root/usr/lib/campusnet/common.uc').read_text(encoding='utf-8')
+    assert 'function delete_portal_rule()' in cm
+    assert "let chk = exec_cmd('ip -4 rule show pref 951');" in cm
+    assert "return !match(to_str(chk.raw_out), /(^|\\n)[ \\t]*951:/);" in cm
+    assert 'function clamp_int(v, def, lo, hi)' in cm
+    assert 'if (n != n) return def;' in cm
+    for line in (
+        'check_interval: clamp_int(g.check_interval, 60, 10, 3600),',
+        'max_backoff: clamp_int(g.max_backoff, 300, 15, 3600),',
+        'fail_threshold: clamp_int(g.fail_threshold, 2, 1, 10),',
+        'jitter_max: clamp_int(g.jitter_max, 12, 0, 120),',
+        'max_parallel: clamp_int(g.max_parallel, 4, 1, 8),',
+        'portal_port: clamp_int(g.portal_port, 803, 1, 65535),',
+        'default_down_mbit: clamp_int(g.default_down_mbit, 50, 1, 10000),',
+        'request_timeout: clamp_int(g.request_timeout, 8, 2, 60),',
+    ):
+        assert line in cm, line
+
+    nm = (ROOT / 'root/usr/lib/campusnet/network.uc').read_text(encoding='utf-8')
+    assert 'function line_mac_supported(iface)' in nm
+    assert "return ctx.get('network', 'cn_' + dev) == 'device';" in nm
+    assert 'line_mac_supported, set_line_mac,' in nm
+    assert 'if (!line_mac_supported(iface)) return false;' in nm
+
+    dm = (ROOT / 'root/usr/lib/campusnet/daemon.uc').read_text(encoding='utf-8')
+    assert 'delete_portal_rule' in dm
+    assert 'if (delete_portal_rule()) {' in dm
+    assert '删除过期门户选路规则失败，保留 portal_select.json 以便重试' in dm
+    assert "exec_cmd('ip -4 rule del pref 951');" not in dm
+
+    pc = (ROOT / 'root/usr/lib/campusnet/portal_cleanup.uc').read_text(encoding='utf-8')
+    assert 'if (delete_portal_rule()) {' in pc
+    assert '保留追踪文件' in pc
+    assert "exec_cmd('ip -4 rule del pref 951');" not in pc
+
+    rpcd = (ROOT / 'root/usr/libexec/rpcd/luci.campusnet').read_text(encoding='utf-8')
+    assert 'delete_portal_rule' in rpcd and 'line_mac_supported' in rpcd
+    assert "'check_interval', 10, 3600, '巡检周期'" in rpcd
+    assert "'max_backoff', 15, 3600, '最大退避时间'" in rpcd
+    assert "'max_parallel', 1, 8, '并发探测线程数'" in rpcd
+    assert 'if (n != n || n < r[1] || n > r[2]) {' in rpcd
+    assert '需为 %d–%d 之间的整数' in rpcd
+    assert 'if (!line_mac_supported(iface)) {' in rpcd
+    assert '该线路使用物理接口，不支持通过本插件修改 MAC' in rpcd
+    assert 'if (!set_line_mac(iface, new_mac)) {' in rpcd
+    assert 'if (!delete_portal_rule()) {' in rpcd
+    assert '清理旧的门户选路规则失败' in rpcd
+    assert "exec_cmd('ip -4 rule del pref 951')" not in rpcd
+
+    js = (ROOT / 'root/www/luci-static/resources/view/campusnet/settings.js').read_text(encoding='utf-8')
+    assert 'min: 10, max: 3600' in js
+    assert 'min: 15, max: 3600' in js
+    assert 'g.jitter_max != null ? g.jitter_max : 12' in js
+    assert 'isNaN(parseInt(jitter.value, 10)) ? 12 : parseInt(jitter.value, 10)' in js
+    assert "保存失败: ' + (r && r.error ? r.error : '未知错误')" in js
 
 
 if __name__ == '__main__':
@@ -458,6 +516,7 @@ if __name__ == '__main__':
         test_landrop_package_sync_and_hardening,
         test_v306_code_and_packaging_hardening,
         test_v307_runtime_and_security_hardening,
+        test_v308_input_and_rule_verification,
     ):
         fn()
         print('PASS', fn.__name__)

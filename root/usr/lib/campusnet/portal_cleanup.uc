@@ -7,7 +7,7 @@
 // while an old helper can never delete a newer selection.
 import * as fs from 'fs';
 import {
-	RUN_DIR, parse_json_safe, to_str, exec_cmd, try_lock, release_lock, log_msg
+	RUN_DIR, parse_json_safe, to_str, delete_portal_rule, try_lock, release_lock, log_msg
 } from '/usr/lib/campusnet/common.uc';
 
 const PORTAL_RULE_FILE = RUN_DIR + '/portal_select.json';
@@ -51,9 +51,12 @@ let removed = false;
 try {
 	s = read_selection();
 	if (s && s.token == token && s.expires && time() >= s.expires) {
-		exec_cmd('ip -4 rule del pref 951');
-		fs.unlink(PORTAL_RULE_FILE);
-		removed = true;
+		if (delete_portal_rule()) {
+			fs.unlink(PORTAL_RULE_FILE);
+			removed = true;
+		} else {
+			log_msg('warn', '临时门户选路到期但删除 pref 951 规则失败，保留追踪文件');
+		}
 	}
 } catch (e) {
 	log_msg('warn', '临时门户选路后台清理异常: ' + to_str(e));
