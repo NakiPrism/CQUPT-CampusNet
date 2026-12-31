@@ -40,9 +40,9 @@ function diagTable(items) {
 		E('p', { class: 'cn-muted' }, '通过 ' + okCount + ' / ' + items.length + ' 项'),
 		E('div', { class: 'cn-table-wrap' }, E('table', { class: 'table' }, [
 			E('tr', { class: 'tr table-titles' }, [
-				E('th', { class: 'th' }, '检查项'),
-				E('th', { class: 'th' }, '状态'),
-				E('th', { class: 'th' }, '详情')
+				E('th', { class: 'th', scope: 'col' }, '检查项'),
+				E('th', { class: 'th', scope: 'col' }, '状态'),
+				E('th', { class: 'th', scope: 'col' }, '详情')
 			]),
 			...items.map(function (it) {
 				return E('tr', { class: 'tr' }, [
@@ -154,6 +154,39 @@ return view.extend({
 		[portal, pport, lport, selfUrl, baseIface, baseDev, downM, upM, interval, maxPar, jitter, failTh, backoff]
 			.forEach(function (el) { el.addEventListener('input', liveValidate); });
 
+		// ---------- unsaved-changes tracking ----------
+		var snapshot = function () {
+			return [
+				enabled.checked, reqHttps.checked, portal.value.trim(), pport.value.trim(), lport.value.trim(),
+				selfUrl.value.trim(), autoKick.checked, proto.value, progIdx.value.trim(), pageIdx.value.trim(),
+				baseIface.value.trim(), baseDev.value.trim(), mvMode.value,
+				tEnabled.checked, bMode.value, cakeEn.checked, cakeDs.value, cakeRtt.value, ipv6Mw.checked,
+				downM.value.trim(), upM.value.trim(),
+				interval.value.trim(), maxPar.value.trim(), autoDhcp.checked, jitter.value.trim(),
+				failTh.value.trim(), backoff.value.trim()
+			].join('\u0001');
+		};
+		var saved = snapshot();
+		var dirty = false;
+		var dirtyNote = E('span', { class: 'cn-warn-text' }, '');
+		var markDirty = function () {
+			var now = snapshot() !== saved;
+			if (now === dirty) return;
+			dirty = now;
+			dirtyNote.textContent = dirty ? '有未保存的修改' : '';
+		};
+		[enabled, reqHttps, portal, pport, lport, selfUrl, autoKick, proto, progIdx, pageIdx, baseIface, baseDev, mvMode,
+			tEnabled, bMode, cakeEn, cakeDs, cakeRtt, ipv6Mw, downM, upM, interval, maxPar, autoDhcp, jitter, failTh, backoff]
+			.forEach(function (el) {
+				el.addEventListener('input', markDirty);
+				el.addEventListener('change', markDirty);
+			});
+		window.addEventListener('beforeunload', function (e) {
+			if (!dirty) return;
+			e.preventDefault();
+			e.returnValue = '';
+		});
+
 		// ---------- diagnostics ----------
 		var diagBox = E('div', { style: 'margin-top:10px' });
 
@@ -210,7 +243,7 @@ return view.extend({
 				cn.field('多线随机错峰抖动上限 (秒)', jitter, '0–120，0 表示关闭错峰', errs.jitter),
 				cn.field('掉线确认阈值 (次)', failTh, '1–10', errs.failTh),
 				cn.field('最大指数退避 (秒)', backoff, '15–3600', errs.backoff),
-				E('div', { style: 'margin:12px 0' }, [
+				E('div', { class: 'cn-inline', style: 'margin:12px 0' }, [
 					E('button', {
 						class: 'btn cbi-button-save',
 						click: function (ev) {
@@ -228,9 +261,14 @@ return view.extend({
 								!!autoDhcp.checked, isNaN(parseInt(jitter.value, 10)) ? 12 : parseInt(jitter.value, 10),
 								parseInt(failTh.value, 10) || 2, parseInt(backoff.value, 10) || 300,
 								!!reqHttps.checked, !!enabled.checked
-							), { ok: '设置已保存并同步', fail: '保存失败' });
+							), { ok: '设置已保存并同步', fail: '保存失败' }).then(function (r) {
+								if (!cn.isOk(r)) return;
+								saved = snapshot();
+								markDirty();
+							});
 						}
-					}, '保存并应用')
+					}, '保存并应用'),
+					dirtyNote
 				])
 			]),
 			E('div', { class: 'cbi-section' }, [

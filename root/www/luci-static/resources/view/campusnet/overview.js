@@ -16,6 +16,30 @@ function refreshIfOk(r) {
 	return r;
 }
 
+// Polling with failure backoff: consecutive failures lengthen the effective
+// interval (10s -> 20s -> 40s -> 60s) and one warning is shown at the third.
+var pollState = { failures: 0, skipUntil: 0 };
+
+function pollFailed() {
+	pollState.failures++;
+	var extra = Math.min(50, 10 * Math.pow(2, pollState.failures - 1) - 10);
+	pollState.skipUntil = Date.now() + extra * 1000;
+	if (pollState.failures === 3) cn.notify('状态轮询连续失败，已降低刷新频率', 'warning');
+}
+
+function pollStatus(self) {
+	if (Date.now() < pollState.skipUntil) return Promise.resolve();
+	return api.status().then(function (fresh) {
+		if (!fresh || fresh.ok === false) {
+			pollFailed();
+			return;
+		}
+		pollState.failures = 0;
+		pollState.skipUntil = 0;
+		self.update(fresh);
+	}, pollFailed);
+}
+
 // ---------- account terminal slots ----------
 function slotPill(icon, label, slot, companionIface) {
 	if (!slot) {
@@ -25,11 +49,14 @@ function slotPill(icon, label, slot, companionIface) {
 				class: 'btn cbi-button cbi-button-add cn-btn-xs',
 				title: '自动复制该账号的加密凭据并创建配套虚拟线路',
 				click: function (ev) {
-					if (!confirm('一键为该账号新增「' + label + '」配套虚拟线路（自动复用已加密保存的密码）？')) return;
-					cn.run(ev.currentTarget, api.pairSlot(companionIface), {
-						ok: function (r) { return '已一键配对 ' + label + ' 线路 ' + r.iface + ' (' + r.dev + ')'; },
-						fail: '配对失败'
-					}).then(refreshIfOk);
+					var btn = ev.currentTarget;
+					cn.confirmDialog('一键配对', '一键为该账号新增「' + label + '」配套虚拟线路（自动复用已加密保存的密码）？', '配对').then(function (ok) {
+						if (!ok) return;
+						cn.run(btn, api.pairSlot(companionIface), {
+							ok: function (r) { return '已一键配对 ' + label + ' 线路 ' + r.iface + ' (' + r.dev + ')'; },
+							fail: '配对失败'
+						}).then(refreshIfOk);
+					});
 				}
 			}, '+ 配对' + label));
 		}
@@ -76,10 +103,10 @@ function showSelfService(btn, accountFull, iface) {
 		ui.showModal('自服务实时在线列表 · ' + accountFull, [
 			srows.length ? E('div', { class: 'cn-table-wrap' }, E('table', { class: 'table' }, [
 				E('tr', { class: 'tr table-titles' }, [
-					E('th', { class: 'th' }, 'IP 地址'),
-					E('th', { class: 'th' }, 'MAC'),
-					E('th', { class: 'th' }, '学校实测终端类型'),
-					E('th', { class: 'th' }, '操作')
+					E('th', { class: 'th', scope: 'col' }, 'IP 地址'),
+					E('th', { class: 'th', scope: 'col' }, 'MAC'),
+					E('th', { class: 'th', scope: 'col' }, '学校实测终端类型'),
+					E('th', { class: 'th', scope: 'col' }, '操作')
 				]),
 				...srows
 			])) : E('p', '该账号当前在自服务系统中无在线设备。'),
@@ -194,12 +221,15 @@ function lineButtons(row) {
 		class: 'btn cbi-button cbi-button-action',
 		title: '先通过自服务踢出同终端类型的旧设备，再立刻重新认证本线',
 		click: function (ev) {
+			var btn = ev.currentTarget;
 			var d = cur();
-			if (!confirm('通过自服务踢出「' + (d.terminal === 'mobile' ? '手机/移动终端' : '电脑/PC') + '」冲突旧设备并立刻重登 ' + d.iface + '？')) return;
-			cn.run(ev.currentTarget, api.kickAndLogin(d.iface), {
-				ok: function (r) { return d.iface + ': ' + (r.msg || '成功'); },
-				fail: '踢旧重登失败'
-			}).then(refreshIfOk);
+			cn.confirmDialog('踢旧重登', '通过自服务踢出「' + (d.terminal === 'mobile' ? '手机/移动终端' : '电脑/PC') + '」冲突旧设备并立刻重登 ' + d.iface + '？', '踢旧重登').then(function (ok) {
+				if (!ok) return;
+				cn.run(btn, api.kickAndLogin(d.iface), {
+					ok: function (r) { return d.iface + ': ' + (r.msg || '成功'); },
+					fail: '踢旧重登失败'
+				}).then(refreshIfOk);
+			});
 		}
 	}, '踢旧重登'));
 
@@ -219,12 +249,15 @@ function lineButtons(row) {
 			class: 'btn cbi-button',
 			title: '注销该线路并暂停自动重连（方便室友临时拿回名额）',
 			click: function (ev) {
+				var btn = ev.currentTarget;
 				var d = cur();
-				if (!confirm('注销 ' + d.iface + ' 并暂停自动重连？（可随时点「恢复」重新上线）')) return;
-				cn.run(ev.currentTarget, api.pauseLine(d.iface, true), {
-					ok: function (r) { return d.iface + ': ' + (r.msg || '已暂停'); },
-					fail: '暂停失败'
-				}).then(refreshIfOk);
+				cn.confirmDialog('注销并暂停', '注销 ' + d.iface + ' 并暂停自动重连？（可随时点「恢复」重新上线）', '注销并暂停').then(function (ok) {
+					if (!ok) return;
+					cn.run(btn, api.pauseLine(d.iface, true), {
+						ok: function (r) { return d.iface + ': ' + (r.msg || '已暂停'); },
+						fail: '暂停失败'
+					}).then(refreshIfOk);
+				});
 			}
 		}, '注销并暂停'));
 	}
@@ -370,9 +403,7 @@ return view.extend({
 		this.update(data);
 		poll.add(L.bind(function () {
 			if (document.hidden) return Promise.resolve();
-			return api.status().then(L.bind(function (fresh) {
-				if (fresh && fresh.ok) this.update(fresh);
-			}, this));
+			return pollStatus(this);
 		}, this), 10);
 		return container;
 	},
@@ -400,10 +431,10 @@ return view.extend({
 		refs.accSection.appendChild(E('h3', {}, '账号终端额度总览（每人限 1 台电脑 + 1 台手机 · 支持一键配对 & 自服务实查）'));
 		refs.accSection.appendChild(E('div', { class: 'cn-table-wrap' }, E('table', { class: 'table' }, [
 			E('tr', { class: 'tr table-titles' }, [
-				E('th', { class: 'th' }, '归属人'),
-				E('th', { class: 'th' }, '校园网账号'),
-				E('th', { class: 'th' }, '终端名额占用情况'),
-				E('th', { class: 'th' }, '自服务')
+				E('th', { class: 'th', scope: 'col' }, '归属人'),
+				E('th', { class: 'th', scope: 'col' }, '校园网账号'),
+				E('th', { class: 'th', scope: 'col' }, '终端名额占用情况'),
+				E('th', { class: 'th', scope: 'col' }, '自服务')
 			]),
 			refs.accBody
 		])));
@@ -444,14 +475,14 @@ return view.extend({
 			E('h3', {}, '线路实时明细（谁在登录 · 手机/电脑 · 延迟与速率）'),
 			E('div', { class: 'cn-table-wrap' }, E('table', { class: 'table' }, [
 				E('tr', { class: 'tr table-titles' }, [
-					E('th', { class: 'th' }, '接口 / 时长'),
-					E('th', { class: 'th' }, 'IPv4 / RTT'),
-					E('th', { class: 'th' }, '归属人 / 账号'),
-					E('th', { class: 'th' }, '终端类型'),
-					E('th', { class: 'th' }, '认证状态'),
-					E('th', { class: 'th' }, '实时速率'),
-					E('th', { class: 'th' }, '限速 / CAKE'),
-					E('th', { class: 'th' }, '操作')
+					E('th', { class: 'th', scope: 'col' }, '接口 / 时长'),
+					E('th', { class: 'th', scope: 'col' }, 'IPv4 / RTT'),
+					E('th', { class: 'th', scope: 'col' }, '归属人 / 账号'),
+					E('th', { class: 'th', scope: 'col' }, '终端类型'),
+					E('th', { class: 'th', scope: 'col' }, '认证状态'),
+					E('th', { class: 'th', scope: 'col' }, '实时速率'),
+					E('th', { class: 'th', scope: 'col' }, '限速 / CAKE'),
+					E('th', { class: 'th', scope: 'col' }, '操作')
 				]),
 				refs.linesBody
 			]))

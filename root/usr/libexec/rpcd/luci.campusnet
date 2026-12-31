@@ -18,7 +18,9 @@ import {
 	add_virtual_line, delete_virtual_line, line_mac_supported, set_line_mac, import_existing_lines,
 	list_mwan3_status, list_system_ifaces
 } from '/usr/lib/campusnet/network.uc';
-import { detect_mwan3_table, sync_traffic, check_flow_offloading, get_cake_stats } from '/usr/lib/campusnet/traffic.uc';
+import {
+	detect_mwan3_table, sync_traffic, check_flow_offloading, get_cake_stats, invalidate_detect_cache
+} from '/usr/lib/campusnet/traffic.uc';
 
 const PORTAL_RULE_FILE = RUN_DIR + '/portal_select.json';
 const PORTAL_LOCK_NAME = 'portal_select';
@@ -358,7 +360,7 @@ if (method == 'status' || method == 'lines') {
 	let offload = check_flow_offloading();
 	let items = [];
 	push(items, { name: '主物理 WAN 设备', ok: !!fs.stat('/sys/class/net/' + base_dev), detail: base_dev });
-	let mw_tbl = detect_mwan3_table();
+	let mw_tbl = detect_mwan3_table(true);
 	push(items, { name: 'MWAN3 nftables 表', ok: !!mw_tbl, detail: mw_tbl ? mw_tbl.label : '未检测到 inet mwan3 或 ip mangle（请确认 mwan3 已启动）' });
 	let mwan_map = list_mwan3_status();
 	let v6_on = 0;
@@ -529,6 +531,7 @@ if (method == 'status' || method == 'lines') {
 	if (args.max_backoff != null) ctx.set('campusnet', 'main', 'max_backoff', to_str(int(args.max_backoff)));
 	if (args.require_https != null) ctx.set('campusnet', 'main', 'require_https', args.require_https ? '1' : '0');
 	ctx.commit('campusnet');
+	invalidate_detect_cache();
 	notify_daemon('HUP');
 	// The daemon reloads config and owns traffic/CAKE sync after HUP; doing it
 	// here too would run `nft`/`tc` twice (and race with the daemon).
@@ -956,6 +959,7 @@ if (method == 'status' || method == 'lines') {
 	reply({ ok: true, msg: '已触发全部线路并行检查与认证' });
 } else if (method == 'traffic_sync') {
 	let cfg = load_config();
+	invalidate_detect_cache();
 	reply({ ok: true, traffic: sync_traffic(cfg) });
 } else if (method == 'select_portal') {
 	let cfg = load_config();

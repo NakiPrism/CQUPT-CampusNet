@@ -259,6 +259,25 @@ function makeSelect(options, selected) {
 	}));
 }
 
+// Modal confirmation (replaces native confirm(), which blocks the UI thread and
+// cannot be styled). Resolves to true when confirmed, false when cancelled.
+function confirmDialog(title, message, okLabel) {
+	return new Promise(function (resolve) {
+		var settle = function (v) {
+			ui.hideModal();
+			resolve(v);
+		};
+		ui.showModal(title, [
+			E('p', {}, message),
+			E('div', { class: 'right' }, [
+				E('button', { class: 'btn', click: function () { settle(false); } }, '取消'),
+				' ',
+				E('button', { class: 'btn cbi-button-action', click: function () { settle(true); } }, okLabel || '确定')
+			])
+		]);
+	});
+}
+
 return baseclass.extend({
 	api: api,
 	init: init,
@@ -278,5 +297,6 @@ return baseclass.extend({
 	copyText: copyText,
 	field: field,
 	makeInput: makeInput,
-	makeSelect: makeSelect
+	makeSelect: makeSelect,
+	confirmDialog: confirmDialog
 });

@@ -15,6 +15,11 @@ const CHUNK_SIZE = 65536;
 const MAX_CLIPS = 30;
 const MAX_JSON_BODY = 1024 * 1024;
 const CLIP_LOCK = SHARE_ROOT + '/.landrop_clip.lock';
+// Whole-request deadlines: a client that keeps trickling bytes can otherwise hold
+// one of the four workers indefinitely (per-socket timeouts only bound idle gaps).
+const REQ_DEADLINE = 120;
+const XFER_DEADLINE = 3600;
+let conn_deadline = 0;
 
 function ensure_dir(path) {
 	if (!fs.stat(path)) {
@@ -289,6 +294,7 @@ function read_http_request(sock) {
 	let buf = '';
 	let header_end = -1;
 	while (length(buf) < 32768) {
+		if (time() > conn_deadline) break;
 		let chunk = sock.recv(8192);
 		if (chunk == null || length(chunk) == 0) break;
 		buf += chunk;
@@ -332,6 +338,7 @@ function read_body_string(sock, req, max_bytes) {
 	if (len > max_bytes) return null;
 	let body = req.rest;
 	while (length(body) < len) {
+		if (time() > conn_deadline) break;
 		let need = len - length(body);
 		let chunk = sock.recv(need > CHUNK_SIZE ? CHUNK_SIZE : need);
 		if (chunk == null || length(chunk) == 0) break;
@@ -431,6 +438,7 @@ function handle_file_stream(sock, req, abs_path, download, safe_download) {
 	if (start > 0) f.seek(start);
 	let remaining = content_len;
 	while (remaining > 0) {
+		if (time() > conn_deadline) break;
 		let to_read = remaining > CHUNK_SIZE ? CHUNK_SIZE : remaining;
 		let buf = f.read(to_read);
 		if (buf == null || length(buf) == 0) break;
@@ -478,6 +486,7 @@ function handle_upload(sock, req) {
 		else written += length(initial);
 	}
 	while (ok && (total == 0 || written < total)) {
+		if (time() > conn_deadline) break;
 		let need = total > 0 ? (total - written) : CHUNK_SIZE;
 		let chunk = sock.recv(need > CHUNK_SIZE ? CHUNK_SIZE : need);
 		if (chunk == null || length(chunk) == 0) break;
@@ -502,9 +511,11 @@ function handle_upload(sock, req) {
 }
 
 function handle_request(sock) {
+	conn_deadline = time() + REQ_DEADLINE;
 	let req = read_http_request(sock);
 	if (!req) return;
 	let p = req.path;
+	if (p == '/api/upload' || p == '/api/raw' || p == '/api/download') conn_deadline = time() + XFER_DEADLINE;
 
 	// Mutating requests must carry a custom header; cross-site browser pages cannot add it
 	// without a CORS preflight, which this server never grants (CSRF protection).
@@ -525,7 +536,17 @@ function handle_request(sock) {
 			return;
 		}
 		send_response(sock, 200, 'OK', 'text/html; charset=utf-8', html,
-			"Content-Security-Policy: default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; media-src 'self' blob:; connect-src 'self'; frame-src 'self'; object-src 'none'; base-uri 'none'; form-action 'none'\r\n");
+			"Content-Security-Policy: default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; media-src 'self' blob:; connect-src 'self'; frame-src 'self'; object-src 'none'; base-uri 'none'; form-action 'none'\r\n");
+		return;
+	}
+
+	if (p == '/app.js' && req.method == 'GET') {
+		let js = fs.readfile(WEB_ROOT + '/app.js');
+		if (!js) {
+			send_response(sock, 404, 'Not Found', 'text/plain; charset=utf-8', 'app.js missing');
+			return;
+		}
+		send_response(sock, 200, 'OK', 'application/javascript; charset=utf-8', js);
 		return;
 	}
 

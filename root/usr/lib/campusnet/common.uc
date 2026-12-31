@@ -4,7 +4,7 @@ import { cursor } from 'uci';
 import * as ubus from 'ubus';
 import * as rtnl from 'rtnl';
 
-const VERSION = '3.0.12';
+const VERSION = '3.0.13';
 const MWAN3TRACK_DIR = '/var/run/mwan3track';
 const RUN_DIR = '/var/run/campusnet';
 const STATE_FILE = '/var/run/campusnet/state.json';
@@ -104,6 +104,25 @@ function exec_cmd(cmd, stdin_data) {
 	let rc = m ? int(m[1]) : 1;
 	let out = m ? substr(raw, 0, length(raw) - length(m[0])) : raw;
 	return { rc, out: trim(out), raw_out: m ? substr(raw, 0, length(raw) - length(m[0])) : raw };
+}
+
+// Remove stdin temp files left behind by exec_cmd() when a process was killed
+// mid-call. Only `in.*` files older than max_age_sec are touched; in-flight
+// calls never run longer than the curl/openssl timeouts.
+function cleanup_stale_inputs(max_age_sec) {
+	let entries = fs.lsdir(RUN_DIR);
+	if (type(entries) != 'array') return 0;
+	let cutoff = time() - (max_age_sec || 600);
+	let removed = 0;
+	for (let name in entries) {
+		if (substr(name, 0, 3) != 'in.') continue;
+		let st = fs.stat(RUN_DIR + '/' + name);
+		if (st && st.type == 'file' && (st.mtime || 0) < cutoff) {
+			fs.unlink(RUN_DIR + '/' + name);
+			removed++;
+		}
+	}
+	return removed;
 }
 
 function atomic_write(path, content, mode) {
@@ -656,6 +675,7 @@ export {
 	PRIVATE_DIR, SECRET_DIR, XOR_KEY, LOCK_STALE_SEC,
 	to_str, rand_int, self_pid, shell_quote, curl_escape, build_curl_config, ensure_dir, exec_cmd,
 	atomic_write, delete_portal_rule, clamp_int, try_lock, touch_lock, release_lock, b64_encode, b64_decode,
+	cleanup_stale_inputs,
 	xor_hex_encode, xor_hex_decode, urlencode, is_valid_ipv4,
 	is_safe_iface, is_safe_dev, is_valid_mac, normalize_mac_colon,
 	normalize_mac_raw, full_account, parse_json_safe, find_slot_conflict,

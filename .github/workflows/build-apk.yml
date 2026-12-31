@@ -23,6 +23,9 @@ jobs:
           python3 build.py
           python3 tests/test_project.py
 
+      - name: Run frontend smoke test
+        run: node tests/frontend_smoke.js
+
   build:
     name: Build Native APK v3 (OpenWrt 25.12)
     needs: test

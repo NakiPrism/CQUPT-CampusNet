@@ -198,14 +198,17 @@ return view.extend({
 					isMain ? E('span') : E('button', {
 						class: 'btn cbi-button-remove',
 						click: function (ev) {
-							if (!confirm('确认无感删除虚拟线路 ' + l.iface + '？将清理其 MACVLAN 与 MWAN3 成员，不重启其他在线线路。')) return;
-							cn.run(ev.currentTarget, api.lineDelete(l.iface), {
-								ok: '已删除线路 ' + l.iface,
-								fail: '删除失败'
-							}).then(function (r) {
-								if (!cn.isOk(r)) return;
-								if (r.warning) ui.addNotification(null, E('p', r.warning), 'warning');
-								self.refresh();
+							var btn = ev.currentTarget;
+							cn.confirmDialog('删除线路', '确认无感删除虚拟线路 ' + l.iface + '？将清理其 MACVLAN 与 MWAN3 成员，不重启其他在线线路。', '删除').then(function (ok) {
+								if (!ok) return;
+								cn.run(btn, api.lineDelete(l.iface), {
+									ok: '已删除线路 ' + l.iface,
+									fail: '删除失败'
+								}).then(function (r) {
+									if (!cn.isOk(r)) return;
+									if (r.warning) ui.addNotification(null, E('p', r.warning), 'warning');
+									self.refresh();
+								});
 							});
 						}
 					}, '删除')
@@ -231,6 +234,13 @@ return view.extend({
 			E('div', { class: 'cn-toolbar' }, [
 				E('button', { class: 'btn cbi-button-add', click: function () { self.openLineModal(null, true); } }, '＋ 新增虚拟线路'),
 				E('button', {
+					class: 'btn cbi-button',
+					title: '重新读取线路与认证状态（外部改动后使用）',
+					click: function (ev) {
+						cn.run(ev.currentTarget, self.refresh(), { fail: '刷新失败' });
+					}
+				}, '刷新'),
+				E('button', {
 					class: 'btn cbi-button-action',
 					click: function (ev) {
 						cn.run(ev.currentTarget, api.importExisting(), {
@@ -245,12 +255,12 @@ return view.extend({
 			E('div', { class: 'cbi-section' }, [
 				E('div', { class: 'cn-table-wrap' }, E('table', { class: 'table' }, [
 					E('tr', { class: 'tr table-titles' }, [
-						E('th', { class: 'th' }, '接口 / 设备 / MAC'),
-						E('th', { class: 'th' }, '归属人'),
-						E('th', { class: 'th' }, '账号 / 凭据'),
-						E('th', { class: 'th' }, '终端类型'),
-						E('th', { class: 'th' }, '权重 / 上下行 CAKE'),
-						E('th', { class: 'th' }, '操作')
+						E('th', { class: 'th', scope: 'col' }, '接口 / 设备 / MAC'),
+						E('th', { class: 'th', scope: 'col' }, '归属人'),
+						E('th', { class: 'th', scope: 'col' }, '账号 / 凭据'),
+						E('th', { class: 'th', scope: 'col' }, '终端类型'),
+						E('th', { class: 'th', scope: 'col' }, '权重 / 上下行 CAKE'),
+						E('th', { class: 'th', scope: 'col' }, '操作')
 					]),
 					this.refs.body
 				]))

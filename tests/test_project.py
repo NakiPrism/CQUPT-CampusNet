@@ -1,10 +1,11 @@
-"""Offline verification suite for campusnet-ax6000 v3.0.12."""
-import base64, hashlib, io, json, re, tarfile, zlib
+"""Offline verification suite for campusnet-ax6000 v3.0.13."""
+import base64, hashlib, io, json, re, shutil, subprocess, tarfile, zlib
 from pathlib import Path
+from unittest import SkipTest
 
 ROOT = Path(__file__).resolve().parents[1]
-EXPECTED_VERSION = '3.0.12'
-EXPECTED_PKGVER = '3.0.12-r1'
+EXPECTED_VERSION = '3.0.13'
+EXPECTED_PKGVER = '3.0.13-r1'
 
 
 def xor_hex(s, key=0x29):
@@ -231,6 +232,7 @@ def test_apk_package_structure():
             'usr/libexec/rpcd/luci.campusnet',
             'usr/share/landrop/landrop.uc',
             'usr/share/landrop/index.html',
+            'usr/share/landrop/app.js',
             'www/luci-static/resources/view/campusnet/overview.js',
             'www/luci-static/resources/view/campusnet/lines.js',
             'www/luci-static/resources/view/campusnet/settings.js',
@@ -305,10 +307,12 @@ def test_landrop_package_sync_and_hardening():
     src = ROOT / 'tools/landrop'
     pkg_uc = ROOT / 'root/usr/share/landrop/landrop.uc'
     pkg_html = ROOT / 'root/usr/share/landrop/index.html'
+    pkg_js = ROOT / 'root/usr/share/landrop/app.js'
     pkg_init = ROOT / 'root/etc/init.d/landrop'
     # tools/landrop is the canonical source; root/ contains the packaged copy.
     assert pkg_uc.read_bytes() == (src / 'landrop.uc').read_bytes()
     assert pkg_html.read_bytes() == (src / 'index.html').read_bytes()
+    assert pkg_js.read_bytes() == (src / 'app.js').read_bytes()
     assert pkg_init.read_bytes() == (src / 'landrop.init').read_bytes()
 
     uc = pkg_uc.read_text(encoding='utf-8')
@@ -327,24 +331,45 @@ def test_landrop_package_sync_and_hardening():
         "let s = type(data) == 'string' ? data : to_str(data);",
     ):
         assert needle in uc, needle
+    # main page CSP: scripts come from the same origin only (no inline scripts)
+    assert "script-src 'self'; style-src 'self' 'unsafe-inline';" in uc
+    assert "script-src 'self' 'unsafe-inline'" not in uc
+    assert "if (p == '/app.js' && req.method == 'GET') {" in uc
+    assert "send_response(sock, 200, 'OK', 'application/javascript; charset=utf-8', js);" in uc
+    # whole-request deadlines bound slow clients that would otherwise pin a worker
+    assert 'const REQ_DEADLINE = 120;' in uc and 'const XFER_DEADLINE = 3600;' in uc
+    assert 'conn_deadline = time() + REQ_DEADLINE;' in uc
+    assert "if (p == '/api/upload' || p == '/api/raw' || p == '/api/download') conn_deadline = time() + XFER_DEADLINE;" in uc
+    assert uc.count('if (time() > conn_deadline) break;') == 4
 
     html = pkg_html.read_text(encoding='utf-8')
-    assert "const POST_HEADERS = {'Content-Type': 'application/json', 'X-Landrop': '1'};" in html
-    assert "xhr.setRequestHeader('X-Landrop', '1');" in html
-    assert 'data-action="rename"' in html and 'data-action="delete"' in html
-    assert 'data-crumb=' in html and 'data-action="copy-clip"' in html
+    js = pkg_js.read_text(encoding='utf-8')
+    # the page script is external and the markup has no inline handlers
+    assert '<script src="app.js"></script>' in html
+    assert '<script>' not in html
+    assert not re.search(r'\son[a-z]+\s*=', html)
+    for el_id in ('id="tabFiles"', 'id="tabClip"', 'id="dropzone"', 'id="progressList"', 'id="searchInput"',
+                  'id="btnNewFolder"', 'id="btnRefresh"', 'id="btnClearClips"', 'id="btnSendClip"',
+                  'id="previewModal"', 'id="btnClosePreview"'):
+        assert el_id in html, el_id
+    for binding in ("on('tabFiles', 'click'", "on('tabClip', 'click'", "on('dropzone', 'click'",
+                    "on('progressList', 'click'", "on('searchInput', 'input'", "on('btnNewFolder', 'click'",
+                    "on('btnRefresh', 'click'", "on('btnClearClips', 'click'", "on('btnSendClip', 'click'",
+                    "on('previewModal', 'click'", "on('btnClosePreview', 'click'"):
+        assert binding in js, binding
+    assert "const POST_HEADERS = {'Content-Type': 'application/json', 'X-Landrop': '1'};" in js
+    assert "xhr.setRequestHeader('X-Landrop', '1');" in js
+    assert 'data-action="rename"' in js and 'data-action="delete"' in js
+    assert 'data-crumb=' in js and 'data-action="copy-clip"' in js
     # Filename-derived inline JS handlers (stored XSS vector) must not come back.
-    assert 'const click = it.is_dir' not in html
-    assert "onclick=\"loadList('${" not in html
-    assert 'onclick="openPreview(' not in html
-    assert 'onclick="renameItem(' not in html
-    assert 'onclick="deleteItem(' not in html
-    assert "onclick=\"deleteClip(" not in html
+    for bad in ('const click = it.is_dir', "onclick=\"loadList('${", 'onclick="openPreview(',
+                'onclick="renameItem(', 'onclick="deleteItem(', "onclick=\"deleteClip("):
+        assert bad not in html and bad not in js, bad
     # Every state-changing fetch must carry the CSRF header.
-    assert html.count('headers: POST_HEADERS') >= 6
-    assert 'function isRiskyDownload(name)' in html
+    assert js.count('headers: POST_HEADERS') >= 6
+    assert 'function isRiskyDownload(name)' in js
     assert '手机安全下载' in html
-    assert '&safe=1' in html
+    assert '&safe=1' in js
 
     init = pkg_init.read_text(encoding='utf-8')
     assert 'WORKERS=4' in init and 'procd_open_instance "worker$i"' in init
@@ -737,7 +762,8 @@ def test_frontend_overview_incremental():
     assert 'build: function (container)' in ov
     assert 'update: function (data)' in ov
     assert 'this.build(container);' in ov and 'this.update(data);' in ov
-    assert 'this.update(fresh);' in ov
+    # polling now goes through pollStatus(self); immediate refreshes use pageRef
+    assert 'this.update(fresh);' in ov or 'self.update(fresh);' in ov
     assert "container.innerHTML = '';" not in ov
     assert 'var sig = JSON.stringify(data);' in ov
     assert 'if (sig === refs.lastSig) return;' in ov
@@ -822,7 +848,7 @@ def test_frontend_lines_form_validation():
 
     # save / delete / import go through cn.run; the modal stays open on failure
     assert lj.count('cn.run(') >= 3
-    assert 'cn.run(ev.currentTarget, api.lineDelete(l.iface)' in lj
+    assert 'cn.run(btn, api.lineDelete(l.iface)' in lj
     assert 'cn.run(ev.currentTarget, api.importExisting()' in lj
     assert 'if (!cn.isOk(r)) return;' in lj
     assert 'ui.hideModal();' in lj and 'self.refresh();' in lj
@@ -917,6 +943,99 @@ def test_frontend_rpc_contract():
         assert 'window.location.reload()' not in (view / page).read_text(encoding='utf-8'), page
 
 
+def test_frontend_ux_polish():
+    view = ROOT / 'root/www/luci-static/resources/view/campusnet'
+    cm = (view / 'common.js').read_text(encoding='utf-8')
+    ov = (view / 'overview.js').read_text(encoding='utf-8')
+    lj = (view / 'lines.js').read_text(encoding='utf-8')
+    sj = (view / 'settings.js').read_text(encoding='utf-8')
+
+    # shared modal confirmation replaces native confirm()
+    assert 'function confirmDialog(title, message, okLabel)' in cm
+    assert 'confirmDialog: confirmDialog' in cm
+    for page in (ov, lj):
+        assert 'cn.confirmDialog(' in page
+        assert 'confirm(' not in re.sub(r'//[^\n]*', '', page)
+
+    # polling: consecutive failures back off and warn once
+    assert 'function pollStatus(self)' in ov
+    assert 'function pollFailed()' in ov
+    assert 'if (pollState.failures === 3)' in ov
+    assert "cn.notify('状态轮询连续失败，已降低刷新频率', 'warning');" in ov
+    assert 'return pollStatus(this);' in ov
+
+    # lines: manual refresh button
+    assert "title: '重新读取线路与认证状态（外部改动后使用）'" in lj
+    assert "cn.run(ev.currentTarget, self.refresh(), { fail: '刷新失败' });" in lj
+
+    # settings: unsaved-changes tracking
+    assert 'var snapshot = function () {' in sj
+    assert "dirtyNote.textContent = dirty ? '有未保存的修改' : '';" in sj
+    assert "window.addEventListener('beforeunload', function (e) {" in sj
+    assert 'saved = snapshot();' in sj
+
+
+def test_low_priority_cleanup():
+    cm = (ROOT / 'root/usr/lib/campusnet/common.uc').read_text(encoding='utf-8')
+    dm = (ROOT / 'root/usr/lib/campusnet/daemon.uc').read_text(encoding='utf-8')
+
+    # stdin temp files left by killed exec_cmd() calls are cleaned by the daemon
+    assert 'function cleanup_stale_inputs(max_age_sec)' in cm
+    assert "if (substr(name, 0, 3) != 'in.') continue;" in cm
+    assert 'cleanup_stale_inputs,' in cm.split('export {')[1]
+    assert 'cleanup_stale_inputs' in dm.split("from './common.uc'")[0]
+    assert 'cleanup_stale_inputs();' in dm
+
+    # a scheduled batch no longer triggers an immediate second full cycle
+    assert 'run_cycle(cur_cfg, due);' in dm
+    assert dm.count('last_full = time();') >= 3
+
+    # table headers carry scope="col"
+    view = ROOT / 'root/www/luci-static/resources/view/campusnet'
+    for page, minimum in (('overview.js', 16), ('lines.js', 6), ('settings.js', 3)):
+        txt = (view / page).read_text(encoding='utf-8')
+        assert txt.count("E('th', { class: 'th', scope: 'col' },") >= minimum, page
+        assert "E('th', { class: 'th' }," not in txt, page
+
+
+def test_traffic_detect_cache():
+    tr = (ROOT / 'root/usr/lib/campusnet/traffic.uc').read_text(encoding='utf-8')
+    dm = (ROOT / 'root/usr/lib/campusnet/daemon.uc').read_text(encoding='utf-8')
+    rpcd = (ROOT / 'root/usr/libexec/rpcd/luci.campusnet').read_text(encoding='utf-8')
+
+    # environment probes are cached for the daemon, negative results never are
+    assert 'const DETECT_TTL = 300;' in tr
+    assert 'function invalidate_detect_cache()' in tr
+    assert 'function detect_mwan3_table(force)' in tr
+    assert 'function ensure_ingress(base_dev)' in tr
+    assert 'mw_tbl_cache = data ? { ts: now, data } : null;' in tr
+    assert 'ingress_cache = null;' in tr
+    assert 'ensure_ingress(base_dev);' in tr
+    assert 'invalidate_detect_cache();' in tr
+    assert 'invalidate_detect_cache\n};' in tr
+
+    # invalidated on mwan3 online-set changes and on config reload
+    assert 'invalidate_detect_cache } from' in dm
+    assert 'if (mwan_online_sig(mwan) != last_mwan_sig) invalidate_detect_cache();' in dm
+    assert dm.count('invalidate_detect_cache();') >= 3
+
+    # diagnostics and manual syncs always re-detect
+    assert 'get_cake_stats, invalidate_detect_cache' in rpcd
+    assert 'let mw_tbl = detect_mwan3_table(true);' in rpcd
+    assert rpcd.count('invalidate_detect_cache();') >= 2
+
+
+def test_frontend_smoke():
+    node = shutil.which('node')
+    if not node:
+        raise SkipTest('node not found')
+    script = ROOT / 'tests/frontend_smoke.js'
+    res = subprocess.run([node, str(script)], capture_output=True, text=True, cwd=str(ROOT))
+    if res.returncode != 0:
+        raise AssertionError('frontend smoke failed:\n' + res.stdout[-4000:] + res.stderr[-2000:])
+    assert 'ALL SMOKE CHECKS PASSED' in res.stdout
+
+
 if __name__ == '__main__':
     for fn in (
         test_version_consistency,
@@ -943,6 +1062,13 @@ if __name__ == '__main__':
         test_frontend_lines_form_validation,
         test_frontend_settings_form,
         test_frontend_rpc_contract,
+        test_frontend_ux_polish,
+        test_low_priority_cleanup,
+        test_traffic_detect_cache,
+        test_frontend_smoke,
     ):
-        fn()
-        print('PASS', fn.__name__)
+        try:
+            fn()
+            print('PASS', fn.__name__)
+        except SkipTest as e:
+            print('SKIP', fn.__name__, '-', e)

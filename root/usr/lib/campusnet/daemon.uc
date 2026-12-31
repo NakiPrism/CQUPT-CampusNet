@@ -9,9 +9,9 @@ import {
 	VERSION, RUN_DIR, STATE_FILE, PID_FILE, EVENTS_FILE, to_str, self_pid,
 	ensure_dir, atomic_write, load_config, parse_json_safe, resolve_iface_runtime,
 	read_net_bytes, discover_base_device, list_macvlan_children, shell_quote, log_msg,
-	delete_portal_rule, try_lock, release_lock
+	delete_portal_rule, try_lock, release_lock, cleanup_stale_inputs
 } from './common.uc';
-import { sync_traffic, reset_all, check_flow_offloading } from './traffic.uc';
+import { sync_traffic, reset_all, check_flow_offloading, invalidate_detect_cache } from './traffic.uc';
 import { list_mwan3_status } from './network.uc';
 
 const WORKER_BIN = '/usr/lib/campusnet/worker.uc';
@@ -196,7 +196,10 @@ function run_batch_parallel(cur_cfg, batch) {
 }
 
 function run_cycle(cur_cfg, target_ifaces) {
+	cleanup_stale_inputs();
 	let mwan = list_mwan3_status();
+	// A changed online set means mwan3 state moved: re-probe tables / qdiscs.
+	if (mwan_online_sig(mwan) != last_mwan_sig) invalidate_detect_cache();
 	let queue = [];
 	for (let line in cur_cfg.lines) {
 		let st = get_state(line.iface);
@@ -236,7 +239,12 @@ function run_scheduled(cur_cfg) {
 			push(due, line.iface);
 		}
 	}
-	if (length(due) > 0) run_cycle(cur_cfg, due);
+	if (length(due) > 0) {
+		run_cycle(cur_cfg, due);
+		// A scheduled batch already synced traffic; do not let the next tick start
+		// a second full cycle right behind it.
+		last_full = time();
+	}
 }
 
 function sample_rates_only(cur_cfg) {
@@ -280,6 +288,7 @@ function sample_rates_only(cur_cfg) {
 	if (changed) normalize_parent_counters(cur_cfg);
 	if (sig != last_mwan_sig) {
 		last_mwan_sig = sig;
+		invalidate_detect_cache();
 		try {
 			traffic_state = sync_traffic(cur_cfg);
 			log_msg('info', sprintf('检测到 mwan3 在线线路变化 (%s)，已即时同步流控', sig || 'none'));
@@ -324,6 +333,7 @@ function tick() {
 	if (reload_cfg) {
 		reload_cfg = false;
 		cfg = load_config();
+		invalidate_detect_cache();
 		base_dev_cache = '';
 		base_dev_at = 0;
 		// Drop per-line state for lines that no longer exist, so state.json and

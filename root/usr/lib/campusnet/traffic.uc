@@ -17,6 +17,12 @@ const IFB_STATE = '/var/run/campusnet/ifb';
 const NFT_SIG_FILE = '/var/run/campusnet/nft.sig';
 const CAKE_CACHE_FILE = RUN_DIR + '/cake_stats.json';
 const CAKE_CACHE_TTL = 4;
+// Environment probes (mwan3 table, ingress qdisc) are cached for the daemon so a
+// steady-state sync does not re-fork `nft`/`tc` for facts that rarely change.
+// Only positive results are cached; callers invalidate on reload / mwan3 changes.
+const DETECT_TTL = 300;
+let mw_tbl_cache = null;
+let ingress_cache = null;
 let last_sync_log = '';
 
 function check_flow_offloading() {
@@ -26,12 +32,36 @@ function check_flow_offloading() {
 	return { software: sw, hardware: hw, active: sw || hw };
 }
 
+function invalidate_detect_cache() {
+	mw_tbl_cache = null;
+	ingress_cache = null;
+}
+
 // Auto-detect which nftables table mwan3 uses: `inet mwan3` (mwan3-nft) or `ip mangle` (iptables-nft).
-function detect_mwan3_table() {
-	if (exec_cmd('nft list table inet mwan3').rc == 0) return { family: 'inet', table: 'mwan3', label: 'inet mwan3 (mwan3-nft)' };
-	if (exec_cmd('nft list chain ip mangle mwan3_rules').rc == 0 || exec_cmd('nft list chain ip mangle mwan3_hook').rc == 0)
-		return { family: 'ip', table: 'mangle', label: 'ip mangle (mwan3 iptables-nft)' };
-	return null;
+function detect_mwan3_table(force) {
+	let now = time();
+	if (!force && mw_tbl_cache && (now - mw_tbl_cache.ts) <= DETECT_TTL) return mw_tbl_cache.data;
+	let data = null;
+	if (exec_cmd('nft list table inet mwan3').rc == 0) data = { family: 'inet', table: 'mwan3', label: 'inet mwan3 (mwan3-nft)' };
+	else if (exec_cmd('nft list chain ip mangle mwan3_rules').rc == 0 || exec_cmd('nft list chain ip mangle mwan3_hook').rc == 0)
+		data = { family: 'ip', table: 'mangle', label: 'ip mangle (mwan3 iptables-nft)' };
+	// A missing table is never cached so a later mwan3 start is picked up immediately.
+	mw_tbl_cache = data ? { ts: now, data } : null;
+	return data;
+}
+
+// Make sure the parent NIC carries an ingress qdisc (needed by the IFB download queues).
+function ensure_ingress(base_dev) {
+	let now = time();
+	if (ingress_cache && ingress_cache.dev == base_dev && (now - ingress_cache.ts) <= DETECT_TTL) return;
+	let qd = exec_cmd(`tc qdisc show dev ${shell_quote(base_dev)}`).out;
+	if (match(qd, /qdisc ingress/)) {
+		ingress_cache = { ts: now, dev: base_dev };
+		return;
+	}
+	exec_cmd(`tc qdisc add dev ${shell_quote(base_dev)} ingress`);
+	// Re-verify on the next sync instead of trusting a possibly failed `tc qdisc add`.
+	ingress_cache = null;
 }
 
 function extract_mark_recursive(node) {
@@ -203,6 +233,7 @@ function reset_cake(base_dev) {
 }
 
 function reset_all(globals) {
+	invalidate_detect_cache();
 	clear_nft();
 	let base_dev = discover_base_device(globals);
 	reset_cake(base_dev);
@@ -367,6 +398,7 @@ function sync_traffic(cfg) {
 	}
 
 	if (length(members) == 0) {
+		invalidate_detect_cache();
 		reset_all(globals);
 		note_sync_log('waiting', '流控等待: 未发现在线 mwan3 线路');
 		return { phase: 'waiting', active_lines: 0, offload };
@@ -382,10 +414,7 @@ function sync_traffic(cfg) {
 	let active_idx = {};
 	if (globals.cake_enabled) {
 		if (is_safe_dev(base_dev)) {
-			let qd = exec_cmd(`tc qdisc show dev ${shell_quote(base_dev)}`).out;
-			if (!match(qd, /qdisc ingress/)) {
-				exec_cmd(`tc qdisc add dev ${shell_quote(base_dev)} ingress`);
-			}
+			ensure_ingress(base_dev);
 		}
 		let total_up = 0;
 		for (let m in members) {
@@ -471,5 +500,6 @@ function get_cake_stats() {
 
 export {
 	detect_mwan3_table, check_flow_offloading, parse_mwan3_policy_json, parse_mwan3_policy_text,
-	build_weighted_nft, clear_nft, reset_cake, reset_all, sync_traffic, get_cake_stats
+	build_weighted_nft, clear_nft, reset_cake, reset_all, sync_traffic, get_cake_stats,
+	invalidate_detect_cache
 };
