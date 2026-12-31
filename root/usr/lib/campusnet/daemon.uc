@@ -30,6 +30,19 @@ let traffic_state = { phase: 'init', active_lines: 0, offload: check_flow_offloa
 let cfg = load_config();
 let last_full = 0;
 let last_rate = 0;
+let base_dev_cache = '';
+let base_dev_at = 0;
+
+// Cache the physical base device for 60s (or until reload/missing device) so
+// the 5-second rate sampler does not open a fresh ubus connection every tick.
+function current_base_dev(cur_cfg) {
+	let now = time();
+	if (!base_dev_cache || (now - base_dev_at) >= 60 || !fs.stat('/sys/class/net/' + base_dev_cache)) {
+		base_dev_cache = discover_base_device(cur_cfg.globals);
+		base_dev_at = now;
+	}
+	return base_dev_cache;
+}
 
 function mwan_online_sig(mwan) {
 	let on = [];
@@ -84,7 +97,7 @@ function update_rates(iface, rx, tx, st) {
 // Subtract MACVLAN child traffic from the parent physical NIC counter (e.g. `wan` on `eth1`)
 // so per-line stats reflect true net traffic instead of summing every child line into `wan1`.
 function normalize_parent_counters(cur_cfg) {
-	let base_dev = discover_base_device(cur_cfg.globals);
+	let base_dev = current_base_dev(cur_cfg);
 	if (!base_dev) return;
 	let children = list_macvlan_children(base_dev);
 	let parent_iface = null;
@@ -147,7 +160,7 @@ function drain_events() {
 // Run a batch of lines concurrently (up to `max_parallel` workers at once)
 function run_batch_parallel(cur_cfg, batch) {
 	ensure_dir(WORKER_DIR, 0o700);
-	let base_dev = discover_base_device(cur_cfg.globals);
+	let base_dev = current_base_dev(cur_cfg);
 	let handles = [];
 	for (let line in batch) {
 		let iface = line.iface;
@@ -228,7 +241,7 @@ function run_scheduled(cur_cfg) {
 
 function sample_rates_only(cur_cfg) {
 	let changed = false;
-	let base_dev = discover_base_device(cur_cfg.globals);
+	let base_dev = current_base_dev(cur_cfg);
 	let mwan = list_mwan3_status();
 	let sig = mwan_online_sig(mwan);
 	for (let line in cur_cfg.lines) {
@@ -311,11 +324,24 @@ function tick() {
 	if (reload_cfg) {
 		reload_cfg = false;
 		cfg = load_config();
+		base_dev_cache = '';
+		base_dev_at = 0;
+		// Drop per-line state for lines that no longer exist, so state.json and
+		// rate samples do not keep ghosts of deleted virtual lines.
+		let known = {};
+		for (let l in cfg.lines) known[l.iface] = true;
+		let next_states = {};
+		let next_samples = {};
 		for (let k in keys(line_states)) {
+			if (!known[k]) continue;
 			line_states[k].halted = false;
 			line_states[k].next_retry = 0;
 			line_states[k].scheduled_at = 0;
+			next_states[k] = line_states[k];
+			if (rate_samples[k]) next_samples[k] = rate_samples[k];
 		}
+		line_states = next_states;
+		rate_samples = next_samples;
 		log_msg('info', '已重载配置');
 	}
 

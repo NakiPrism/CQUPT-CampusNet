@@ -3,9 +3,13 @@
 [ -n "$INTERFACE" ] || exit 0
 case "$ACTION" in
 	ifup|ifdown|ifupdate)
-		if [ -f /var/run/campusnet/daemon.pid ]; then
+		pid="$(cat /var/run/campusnet/daemon.pid 2>/dev/null)"
+		# Only queue/signalling when the PID really is the campusnet daemon, so a
+		# stale PID file can never signal an unrelated recycled process.
+		if [ -n "$pid" ] && [ -r "/proc/$pid/cmdline" ] &&
+			tr '\0' ' ' < "/proc/$pid/cmdline" 2>/dev/null | grep -q 'daemon\.uc'; then
 			printf '%s %s %s\n' "$(date +%s)" "$ACTION" "$INTERFACE" >> /var/run/campusnet/events.queue 2>/dev/null
-			kill -USR1 "$(cat /var/run/campusnet/daemon.pid 2>/dev/null)" 2>/dev/null || true
+			kill -USR1 "$pid" 2>/dev/null || true
 		fi
 		;;
 esac

@@ -1,10 +1,10 @@
-"""Offline verification suite for campusnet-ax6000 v3.0.9."""
+"""Offline verification suite for campusnet-ax6000 v3.0.10."""
 import base64, hashlib, io, json, re, tarfile, zlib
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
-EXPECTED_VERSION = '3.0.9'
-EXPECTED_PKGVER = '3.0.9-r1'
+EXPECTED_VERSION = '3.0.10'
+EXPECTED_PKGVER = '3.0.10-r1'
 
 
 def xor_hex(s, key=0x29):
@@ -407,13 +407,14 @@ def test_v307_runtime_and_security_hardening():
 
     pt = (ROOT / 'root/usr/lib/campusnet/portal.uc').read_text(encoding='utf-8')
     ss = (ROOT / 'root/usr/lib/campusnet/selfservice.uc').read_text(encoding='utf-8')
-    assert 'curl_escape(opts.url)' in pt and 'curl_escape(opts.data)' in pt
-    assert 'curl_escape(opts.url)' in ss and 'curl_escape(opts.data)' in ss
+    assert 'function build_curl_config(opts)' in cm
+    assert 'build_curl_config({' in pt and 'build_curl_config({' in ss
+    assert 'curl_escape(opts.url)' not in pt and 'curl_escape(opts.url)' not in ss
 
     rpcd = (ROOT / 'root/usr/libexec/rpcd/luci.campusnet').read_text(encoding='utf-8')
-    # No blind background delete: the only sleeper must call the token-verified helper.
-    assert '(sleep 1200; ip -4 rule del' not in rpcd
-    assert '(sleep 1200; /usr/bin/ucode ' in rpcd
+    # No blind background delete and no shell sleeper: the only expiry helper is token-verified.
+    assert 'sleep 1200' not in rpcd
+    assert "exec_cmd('(/usr/bin/ucode ' + shell_quote(PORTAL_CLEANUP_BIN)" in rpcd
     assert 'atomic_write(PORTAL_RULE_FILE,' in rpcd
     assert 'let lk = try_lock(args.iface);' in rpcd
     assert "const PORTAL_LOCK_NAME = 'portal_select';" in rpcd
@@ -422,7 +423,7 @@ def test_v307_runtime_and_security_hardening():
     assert 'release_lock(lk);' in rpcd
     assert "const PORTAL_CLEANUP_BIN = '/usr/lib/campusnet/portal_cleanup.uc';" in rpcd
     assert "let token = sprintf('%x%x%x', time(), rand_int(0x7fffffff), rand_int(0x7fffffff));" in rpcd
-    assert 'sleep 1200; /usr/bin/ucode ' in rpcd
+    assert 'echo $! > ' in rpcd
 
     pc = (ROOT / 'root/usr/lib/campusnet/portal_cleanup.uc').read_text(encoding='utf-8')
     assert 'function wait_until_expiry()' in pc
@@ -481,7 +482,7 @@ def test_v308_input_and_rule_verification():
     assert "'check_interval', 10, 3600, '巡检周期'" in rpcd
     assert "'max_backoff', 15, 3600, '最大退避时间'" in rpcd
     assert "'max_parallel', 1, 8, '并发探测线程数'" in rpcd
-    assert 'if (n != n || n < r[1] || n > r[2]) {' in rpcd
+    assert 'if (!valid_int(v, r[1], r[2])) {' in rpcd
     assert '需为 %d–%d 之间的整数' in rpcd
     assert 'if (!line_mac_supported(iface)) {' in rpcd
     assert '该线路使用物理接口，不支持通过本插件修改 MAC' in rpcd
@@ -553,6 +554,101 @@ def test_v309_status_hotpath_children_and_secret_rollback():
     assert '}, this), 10);' in ov
 
 
+def test_v310_log_lock_helper_lifecycle_and_shared_curl():
+    cm = (ROOT / 'root/usr/lib/campusnet/common.uc').read_text(encoding='utf-8')
+    assert "try_lock('log')" in cm
+    assert 'for (let i = 0; i < 10 && !lk; i++) {' in cm
+    assert 'if (st && ((st.mode || 0) & 0o077) != 0) fs.chmod(LOG_FILE, 0o600);' in cm
+    assert 'function build_curl_config(opts)' in cm
+    assert 'curl_escape, build_curl_config, ensure_dir, exec_cmd' in cm
+
+    rpcd = (ROOT / 'root/usr/libexec/rpcd/luci.campusnet').read_text(encoding='utf-8')
+    assert 'let t = sync_traffic(cfg);' not in rpcd
+    assert '// The daemon reloads config and owns traffic/CAKE sync after HUP; doing it' in rpcd
+    assert 'const PORTAL_HELPER_PID_FILE = RUN_DIR' in rpcd
+    assert 'function stop_previous_portal_helper()' in rpcd
+    assert "if (index(cmd, 'portal_cleanup.uc') >= 0) exec_cmd('kill ' + pid + ' 2>/dev/null');" in rpcd
+    assert rpcd.count('stop_previous_portal_helper();') >= 2
+    assert 'echo $! > ' in rpcd
+    assert 'sleep 1200' not in rpcd
+    assert rpcd.count("try_lock('topology')") >= 4
+    assert "reply({ ok: false, error: '线路正在变更中，请稍后重试' });" in rpcd
+    assert "let new_password = args.password != null ? to_str(args.password) : '';" in rpcd
+    assert 'if (new_password && !is_valid_secret(new_password)) {' in rpcd
+    assert "reply({ ok: false, error: '认证协议无效' });" in rpcd
+    assert "reply({ ok: false, error: '运营商参数无效' });" in rpcd
+    assert 'if (password && !set_secret(r.iface, password)) {' in rpcd
+    # daemon identity: never signal / report a recycled PID
+    assert 'function daemon_pid()' in rpcd
+    assert "if (!fs.stat('/proc/' + pid)) return '';" in rpcd
+    assert "if (!cmd || index(cmd, 'daemon.uc') < 0) return '';" in rpcd
+    assert "match(cmd, /daemon\\.uc/)" not in rpcd
+    assert "match(cmd, /portal_cleanup\\.uc/)" not in rpcd
+    assert 'return !!daemon_pid();' in rpcd
+    assert "function valid_int(v, lo, hi) {" in rpcd
+    # enum / address / device / per-line numeric validation
+    assert "reply({ ok: false, error: '认证门户 IP 无效' });" in rpcd
+    assert "reply({ ok: false, error: '主物理 WAN 设备名无效' });" in rpcd
+    assert "reply({ ok: false, error: '主 WAN 逻辑接口名无效' });" in rpcd
+    assert "reply({ ok: false, error: 'MWAN3 权重需为 1–100 之间的整数' });" in rpcd
+    assert "reply({ ok: false, error: 'MAC 地址不能为空（如需更换请填写新的 MAC 地址）' });" in rpcd
+    assert 'let mac_arg = args.mac != null ? trim(to_str(args.mac)) : null;' in rpcd
+    assert 'add_virtual_line(cfg.globals, { weight: args.weight || 1, mac: mac_arg })' in rpcd
+    assert 'int(args.weight) >= 1)' not in rpcd
+    assert 'args.down_mbit > 0 ?' not in rpcd
+
+    dm = (ROOT / 'root/usr/lib/campusnet/daemon.uc').read_text(encoding='utf-8')
+    assert 'function current_base_dev(cur_cfg)' in dm
+    assert 'base_dev_cache = discover_base_device(cur_cfg.globals);' in dm
+    assert dm.count('let base_dev = current_base_dev(cur_cfg);') >= 3
+    assert "base_dev_cache = '';" in dm
+    assert 'let known = {};' in dm
+    assert 'if (!known[k]) continue;' in dm
+    assert 'line_states = next_states;' in dm
+    assert 'rate_samples = next_samples;' in dm
+
+    nm = (ROOT / 'root/usr/lib/campusnet/network.uc').read_text(encoding='utf-8')
+    assert 'function reload_runtime()' in nm
+    assert nm.count('reload_runtime();') >= 2
+    assert "if (!created) die('接口设备 ' + dev + ' 未创建');" in nm
+    assert "return { ok: true, iface, dev, warning };" in nm
+
+    hp = (ROOT / 'root/etc/hotplug.d/iface/95-campusnet').read_text(encoding='utf-8')
+    assert "grep -q 'daemon\\.uc'" in hp
+    init = (ROOT / 'root/etc/init.d/campusnet').read_text(encoding='utf-8')
+    assert "grep -q 'daemon\\.uc'" in init
+    lj = (ROOT / 'root/www/luci-static/resources/view/campusnet/lines.js').read_text(encoding='utf-8')
+    assert "ui.addNotification(null, E('p', r.warning), 'warning');" in lj
+    assert 'window.setTimeout(function () { window.location.reload(); }, 2500);' in lj
+
+    pc = (ROOT / 'root/usr/lib/campusnet/portal_cleanup.uc').read_text(encoding='utf-8')
+    assert 'const PORTAL_HELPER_PID_FILE = RUN_DIR' in pc
+    assert 'function remove_pidfile()' in pc
+    assert 'self_pid' in pc
+    assert 'for (let i = 0; i < 240; i++) {' in pc
+    assert 'if (wait_sec > 30) wait_sec = 30;' in pc
+    assert 'remove_pidfile();' in pc
+
+    pt = (ROOT / 'root/usr/lib/campusnet/portal.uc').read_text(encoding='utf-8')
+    ss = (ROOT / 'root/usr/lib/campusnet/selfservice.uc').read_text(encoding='utf-8')
+    assert 'build_curl_config({' in pt and 'build_curl_config({' in ss
+    assert 'curl_escape' not in pt and 'curl_escape' not in ss
+
+    ld = (ROOT / 'tools/landrop/landrop.uc').read_text(encoding='utf-8')
+    assert "if (type(v) == 'string') return v;" in ld
+    assert 'if (index(raw_name, chr(0)) >= 0) return null;' in ld
+    assert "send_json(sock, 400, { ok: false, error: '文件名包含非法字符' });" in ld
+    assert 'index(raw_name, chr(0)) >= 0 || !name' in ld
+    assert 'index(raw_new, chr(0)) >= 0 || !new_name' in ld
+    assert "replace(replace(to_str(filename), chr(0), '')" not in ld
+
+    bt = (ROOT / 'tests/test_runtime_behavior.uc').read_text(encoding='utf-8')
+    for needle in ('clamp_nan_default', 'secret_129_bad', 'curl_url_escaped', 'self_cookie_jar', 'nul_index_finds_after_nul'):
+        assert needle in bt, needle
+    assert 'ALL RUNTIME BEHAVIOR CHECKS PASSED' in bt
+    assert 'test_runtime_behavior.uc' in (ROOT / 'README.md').read_text(encoding='utf-8')
+
+
 if __name__ == '__main__':
     for fn in (
         test_version_consistency,
@@ -573,6 +669,7 @@ if __name__ == '__main__':
         test_v307_runtime_and_security_hardening,
         test_v308_input_and_rule_verification,
         test_v309_status_hotpath_children_and_secret_rollback,
+        test_v310_log_lock_helper_lifecycle_and_shared_curl,
     ):
         fn()
         print('PASS', fn.__name__)

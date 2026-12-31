@@ -23,6 +23,7 @@ function ensure_dir(path) {
 }
 
 function to_str(v) {
+	if (type(v) == 'string') return v;
 	return v == null ? '' : sprintf('%s', v);
 }
 
@@ -340,7 +341,10 @@ function read_body_string(sock, req, max_bytes) {
 }
 
 function unique_dest_path(dir_abs, filename, overwrite) {
-	let safe_name = replace(replace(to_str(filename), chr(0), ''), /[\/\\]/g, '_');
+	let raw_name = to_str(filename);
+	// NUL cannot be stripped reliably (replace() is not binary-safe), so reject it.
+	if (index(raw_name, chr(0)) >= 0) return null;
+	let safe_name = replace(raw_name, /[\/\\]/g, '_');
 	safe_name = trim(safe_name);
 	if (!safe_name || safe_name == '.' || safe_name == '..' || substr(safe_name, 0, 9) == '.landrop_') {
 		safe_name = 'upload_' + to_str(time()) + '_' + rand_hex(2);
@@ -452,6 +456,10 @@ function handle_upload(sock, req) {
 	if (req.headers['x-file-name']) raw_name = url_decode(raw_name);
 	let overwrite = req.query.overwrite == '1' || req.headers['x-overwrite'] == '1';
 	let dest = unique_dest_path(target.abs, raw_name, overwrite);
+	if (!dest) {
+		send_json(sock, 400, { ok: false, error: '文件名包含非法字符' });
+		return;
+	}
 	let tmp_path = target.abs + '/.landrop_part_' + to_str(time()) + '_' + rand_hex(4);
 
 	let f = fs.open(tmp_path, 'w');
@@ -593,8 +601,9 @@ function handle_request(sock) {
 			return;
 		}
 		let base = resolve_safe(body.path || '');
-		let name = trim(replace(replace(to_str(body.name), chr(0), ''), /[\/\\]/g, ''));
-		if (!base || !name || name == '.' || name == '..' || substr(name, 0, 9) == '.landrop_') {
+		let raw_name = to_str(body.name);
+		let name = trim(replace(raw_name, /[\/\\]/g, ''));
+		if (!base || index(raw_name, chr(0)) >= 0 || !name || name == '.' || name == '..' || substr(name, 0, 9) == '.landrop_') {
 			send_json(sock, 400, { ok: false, error: '非法目录名' });
 			return;
 		}
@@ -618,8 +627,9 @@ function handle_request(sock) {
 			return;
 		}
 		let src = resolve_safe(body.path);
-		let new_name = trim(replace(replace(to_str(body.new_name), chr(0), ''), /[\/\\]/g, ''));
-		if (!src || !src.rel || !new_name || new_name == '.' || new_name == '..' || substr(new_name, 0, 9) == '.landrop_') {
+		let raw_new = to_str(body.new_name);
+		let new_name = trim(replace(raw_new, /[\/\\]/g, ''));
+		if (!src || !src.rel || index(raw_new, chr(0)) >= 0 || !new_name || new_name == '.' || new_name == '..' || substr(new_name, 0, 9) == '.landrop_') {
 			send_json(sock, 400, { ok: false, error: '非法名称或路径' });
 			return;
 		}

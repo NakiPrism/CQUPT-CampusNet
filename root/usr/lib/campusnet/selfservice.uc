@@ -6,7 +6,7 @@
 import * as fs from 'fs';
 import {
 	RUN_DIR, to_str, rand_int, self_pid, urlencode, ensure_dir,
-	exec_cmd, shell_quote, curl_escape, parse_json_safe, log_msg
+	exec_cmd, shell_quote, build_curl_config, parse_json_safe, log_msg
 } from './common.uc';
 
 function bare_account(account) {
@@ -24,22 +24,18 @@ function normalize_terminal(raw) {
 }
 
 function curl_self(cookie_file, opts) {
-	let lines = [
-		'silent',
-		'show-error',
-		'insecure',
-		'location',
-		'noproxy = "*"',
-		'max-time = ' + to_str(opts.timeout || 10),
-		'cookie = "' + curl_escape(cookie_file) + '"',
-		'cookie-jar = "' + curl_escape(cookie_file) + '"',
-		'request = "' + curl_escape(opts.method || 'GET') + '"',
-		'url = "' + curl_escape(opts.url) + '"',
-	];
-	if (opts.referer) push(lines, 'header = "Referer: ' + curl_escape(opts.referer) + '"');
-	if (opts.content_type) push(lines, 'header = "Content-Type: ' + curl_escape(opts.content_type) + '"');
-	if (opts.data != null) push(lines, 'data = "' + curl_escape(opts.data) + '"');
-	return exec_cmd('curl -4 -K -', join('\n', lines) + '\n');
+	let config = build_curl_config({
+		insecure: true,
+		location: true,
+		timeout: opts.timeout || 10,
+		cookie: cookie_file,
+		method: opts.method,
+		url: opts.url,
+		referer: opts.referer,
+		content_type: opts.content_type,
+		data: opts.data,
+	});
+	return exec_cmd('curl -4 -K -', config);
 }
 
 function self_login(base, cookie_file, account, password) {

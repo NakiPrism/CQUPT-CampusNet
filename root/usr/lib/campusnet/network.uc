@@ -28,6 +28,13 @@ function restore_configs() {
 	}
 }
 
+// Re-apply the restored configuration to every runtime consumer (not only netifd).
+function reload_runtime() {
+	exec_cmd('ubus call network reload');
+	exec_cmd('/etc/init.d/firewall reload');
+	exec_cmd('/etc/init.d/mwan3 reload');
+}
+
 function find_default_rule(ctx) {
 	if (ctx.get('mwan3', 'default_rule_v4') == 'rule') return 'default_rule_v4';
 	if (ctx.get('mwan3', 'default_rule') == 'rule') return 'default_rule';
@@ -345,11 +352,19 @@ function add_virtual_line(globals, opts) {
 		exec_cmd('mwan3 ifup ' + shell_quote(iface));
 		if (v6_iface) exec_cmd('mwan3 ifup ' + shell_quote(v6_iface));
 
+		// Only report success once netifd has really created the MACVLAN device.
+		let created = false;
+		for (let i = 0; i < 15; i++) {
+			if (fs.stat('/sys/class/net/' + dev)) { created = true; break; }
+			sleep(200);
+		}
+		if (!created) die('接口设备 ' + dev + ' 未创建');
+
 		log_msg('info', sprintf('已无感添加虚拟线路 %s (%s -> %s, mode=%s, mac=%s%s)', iface, dev, base_dev, globals.macvlan_mode || 'vepa', mac, v6_iface ? (', +IPv6 ' + v6_iface) : ''));
 		return { ok: true, iface, v6_iface, dev, base_dev, weight, mac };
 	} catch (e) {
 		restore_configs();
-		exec_cmd('ubus call network reload');
+		reload_runtime();
 		log_msg('error', '添加虚拟线路失败并已回滚: ' + to_str(e));
 		return { ok: false, error: '添加失败并已回滚: ' + to_str(e) };
 	}
@@ -421,11 +436,17 @@ function delete_virtual_line(globals, iface) {
 		exec_cmd('/etc/init.d/firewall reload');
 		exec_cmd('/etc/init.d/mwan3 reload');
 
+		let warning = '';
+		if (dev && fs.stat('/sys/class/net/' + dev)) {
+			warning = '配置已删除，但设备 ' + dev + ' 仍存在，请稍后重试或手动清理';
+			log_msg('warn', sprintf('[%s] %s', iface, warning));
+		}
+
 		log_msg('info', sprintf('已无感删除虚拟线路 %s (%s)', iface, dev));
-		return { ok: true, iface, dev };
+		return { ok: true, iface, dev, warning };
 	} catch (e) {
 		restore_configs();
-		exec_cmd('ubus call network reload');
+		reload_runtime();
 		log_msg('error', '删除虚拟线路失败并已回滚: ' + to_str(e));
 		return { ok: false, error: '删除失败并已回滚: ' + to_str(e) };
 	}

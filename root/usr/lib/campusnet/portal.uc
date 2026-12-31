@@ -10,7 +10,7 @@ import * as fs from 'fs';
 import {
 	to_str, b64_encode, b64_decode, xor_hex_encode, urlencode, full_account,
 	normalize_mac_raw, is_valid_ipv4, is_safe_dev, parse_json_safe, exec_cmd,
-	shell_quote, curl_escape, rand_int
+	shell_quote, build_curl_config, rand_int
 } from './common.uc';
 
 const MWAN3_WRAP_SO = '/lib/mwan3/libwrap_mwan3_sockopt.so.1.0';
@@ -74,28 +74,22 @@ function classify_result(obj) {
 function curl_request(opts) {
 	let use_mwan_wrap = !!(opts.mwan3_bypass && opts.ip && is_valid_ipv4(opts.ip) &&
 		is_safe_dev(opts.dev) && fs.stat(MWAN3_WRAP_SO));
-	let lines = [
-		'silent',
-		'show-error',
-		'noproxy = "*"',
-		'max-time = ' + to_str(opts.timeout || 8),
-		'request = "' + curl_escape(opts.method || 'GET') + '"',
-		'url = "' + curl_escape(opts.url) + '"',
-	];
-	if (!use_mwan_wrap) push(lines, 'interface = "' + curl_escape(opts.dev) + '"');
-	if (opts.referer) push(lines, 'header = "Referer: ' + curl_escape(opts.referer) + '"');
-	if (opts.ua) push(lines, 'header = "User-Agent: ' + curl_escape(opts.ua) + '"');
-	if (opts.content_type) push(lines, 'header = "Content-Type: ' + curl_escape(opts.content_type) + '"');
-	if (opts.data != null) push(lines, 'data = "' + curl_escape(opts.data) + '"');
-	if (opts.write_code) {
-		push(lines, 'output = "/dev/null"');
-		push(lines, 'write-out = "%{http_code} %{time_connect}"');
-	}
+	let config = build_curl_config({
+		timeout: opts.timeout || 8,
+		method: opts.method,
+		url: opts.url,
+		interface: use_mwan_wrap ? '' : opts.dev,
+		referer: opts.referer,
+		ua: opts.ua,
+		content_type: opts.content_type,
+		data: opts.data,
+		write_code: opts.write_code,
+	});
 	let cmd = use_mwan_wrap
 		? sprintf('DEVICE=%s SRCIP=%s FWMARK=0x3f00 FAMILY=ipv4 LD_PRELOAD=%s curl -4 -K -',
 			shell_quote(opts.dev), shell_quote(opts.ip), shell_quote(MWAN3_WRAP_SO))
 		: 'curl -4 -K -';
-	return exec_cmd(cmd, join('\n', lines) + '\n');
+	return exec_cmd(cmd, config);
 }
 
 // Parse Dr.COM uid prefix to detect terminal type reported by portal when available:

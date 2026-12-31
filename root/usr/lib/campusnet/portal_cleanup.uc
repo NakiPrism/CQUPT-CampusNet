@@ -7,11 +7,12 @@
 // while an old helper can never delete a newer selection.
 import * as fs from 'fs';
 import {
-	RUN_DIR, parse_json_safe, to_str, delete_portal_rule, try_lock, release_lock, log_msg
+	RUN_DIR, parse_json_safe, to_str, self_pid, delete_portal_rule, try_lock, release_lock, log_msg
 } from '/usr/lib/campusnet/common.uc';
 
 const PORTAL_RULE_FILE = RUN_DIR + '/portal_select.json';
 const PORTAL_LOCK_NAME = 'portal_select';
+const PORTAL_HELPER_PID_FILE = RUN_DIR + '/portal_cleanup.pid';
 
 let token = ARGV[0] || '';
 if (!token) exit(0);
@@ -20,17 +21,22 @@ function read_selection() {
 	return parse_json_safe(fs.readfile(PORTAL_RULE_FILE) || '');
 }
 
+function remove_pidfile() {
+	let raw = trim(fs.readfile(PORTAL_HELPER_PID_FILE) || '');
+	if (raw == to_str(self_pid())) fs.unlink(PORTAL_HELPER_PID_FILE);
+}
+
 // Wait until the persisted expiry. Re-read periodically so a replaced or
 // cleared selection lets the old helper exit instead of removing the new one.
 function wait_until_expiry() {
-	for (let i = 0; i < 8; i++) {
+	for (let i = 0; i < 240; i++) {
 		let s = read_selection();
 		if (!s || s.token != token) return null;
 		let now = time();
 		let exp = int(s.expires || 0);
 		if (!exp || now >= exp) return s;
 		let wait_sec = exp - now;
-		if (wait_sec > 1200) wait_sec = 1200;
+		if (wait_sec > 30) wait_sec = 30;
 		if (wait_sec < 1) wait_sec = 1;
 		sleep(wait_sec * 1000);
 	}
@@ -38,14 +44,20 @@ function wait_until_expiry() {
 }
 
 let s = wait_until_expiry();
-if (!s || s.token != token) exit(0);
+if (!s || s.token != token) {
+	remove_pidfile();
+	exit(0);
+}
 
 let lk = null;
 for (let i = 0; i < 100 && !lk; i++) {
 	lk = try_lock(PORTAL_LOCK_NAME);
 	if (!lk) sleep(50);
 }
-if (!lk) exit(1);
+if (!lk) {
+	remove_pidfile();
+	exit(1);
+}
 
 let removed = false;
 try {
@@ -63,3 +75,4 @@ try {
 }
 release_lock(lk);
 if (removed) log_msg('info', '临时门户选路已到期并自动清理');
+remove_pidfile();

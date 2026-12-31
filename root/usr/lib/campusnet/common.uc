@@ -4,7 +4,7 @@ import { cursor } from 'uci';
 import * as ubus from 'ubus';
 import * as rtnl from 'rtnl';
 
-const VERSION = '3.0.9';
+const VERSION = '3.0.10';
 const MWAN3TRACK_DIR = '/var/run/mwan3track';
 const RUN_DIR = '/var/run/campusnet';
 const STATE_FILE = '/var/run/campusnet/state.json';
@@ -51,6 +51,32 @@ function curl_escape(s) {
 	let t = replace(to_str(s), /[\r\n]+/g, ' ');
 	t = replace(t, /\\/g, '\\\\');
 	return replace(t, /"/g, '\\"');
+}
+
+// Shared curl `-K -` stdin config builder. Every value is curl_escape()'d so
+// credentials / URLs / headers can never break out of the quoted config value.
+function build_curl_config(opts) {
+	let lines = [ 'silent', 'show-error' ];
+	if (opts.insecure) push(lines, 'insecure');
+	if (opts.location) push(lines, 'location');
+	push(lines, 'noproxy = "*"');
+	push(lines, 'max-time = ' + to_str(opts.timeout || 8));
+	if (opts.cookie) {
+		push(lines, 'cookie = "' + curl_escape(opts.cookie) + '"');
+		push(lines, 'cookie-jar = "' + curl_escape(opts.cookie) + '"');
+	}
+	push(lines, 'request = "' + curl_escape(opts.method || 'GET') + '"');
+	push(lines, 'url = "' + curl_escape(opts.url) + '"');
+	if (opts.interface) push(lines, 'interface = "' + curl_escape(opts.interface) + '"');
+	if (opts.referer) push(lines, 'header = "Referer: ' + curl_escape(opts.referer) + '"');
+	if (opts.ua) push(lines, 'header = "User-Agent: ' + curl_escape(opts.ua) + '"');
+	if (opts.content_type) push(lines, 'header = "Content-Type: ' + curl_escape(opts.content_type) + '"');
+	if (opts.data != null) push(lines, 'data = "' + curl_escape(opts.data) + '"');
+	if (opts.write_code) {
+		push(lines, 'output = "/dev/null"');
+		push(lines, 'write-out = "%{http_code} %{time_connect}"');
+	}
+	return join('\n', lines) + '\n';
 }
 
 function ensure_dir(path, mode) {
@@ -585,23 +611,35 @@ function log_msg(level, msg) {
 	let d = localtime();
 	let ts = sprintf('%04d-%02d-%02d %02d:%02d:%02d', d.year, d.mon, d.mday, d.hour, d.min, d.sec);
 	let line = sprintf('[%s] [%s] %s\n', ts, uc(level), to_str(msg));
+	// Serialize append + trim across daemon/worker/rpcd/helper processes so the
+	// read-compact-rename step can never lose a line appended by another process.
+	// If the lock is temporarily busy we still append (never drop a message).
+	let lk = null;
+	for (let i = 0; i < 10 && !lk; i++) {
+		lk = try_lock('log');
+		if (!lk) sleep(10);
+	}
 	let f = fs.open(LOG_FILE, 'a');
 	if (f) {
 		f.write(line);
 		f.close();
-		fs.chmod(LOG_FILE, 0o600);
 	} else {
 		atomic_write(LOG_FILE, line, 0o600);
+		if (lk) release_lock(lk);
 		return;
 	}
-	let st = fs.stat(LOG_FILE);
-	if (st && (st.size || 0) > 65536) {
-		let cur = fs.readfile(LOG_FILE) || '';
-		let rows = filter(split(cur, '\n'), (l) => length(l) > 0);
-		if (length(rows) > 450) {
-			rows = slice(rows, length(rows) - 350);
-			atomic_write(LOG_FILE, join('\n', rows) + '\n', 0o600);
+	if (lk) {
+		let st = fs.stat(LOG_FILE);
+		if (st && ((st.mode || 0) & 0o077) != 0) fs.chmod(LOG_FILE, 0o600);
+		if (st && (st.size || 0) > 65536) {
+			let cur = fs.readfile(LOG_FILE) || '';
+			let rows = filter(split(cur, '\n'), (l) => length(l) > 0);
+			if (length(rows) > 450) {
+				rows = slice(rows, length(rows) - 350);
+				atomic_write(LOG_FILE, join('\n', rows) + '\n', 0o600);
+			}
 		}
+		release_lock(lk);
 	}
 }
 
@@ -616,7 +654,7 @@ function read_logs(max_lines) {
 export {
 	VERSION, MWAN3TRACK_DIR, RUN_DIR, STATE_FILE, LOG_FILE, PID_FILE, EVENTS_FILE,
 	PRIVATE_DIR, SECRET_DIR, XOR_KEY, LOCK_STALE_SEC,
-	to_str, rand_int, self_pid, shell_quote, curl_escape, ensure_dir, exec_cmd,
+	to_str, rand_int, self_pid, shell_quote, curl_escape, build_curl_config, ensure_dir, exec_cmd,
 	atomic_write, delete_portal_rule, clamp_int, try_lock, touch_lock, release_lock, b64_encode, b64_decode,
 	xor_hex_encode, xor_hex_decode, urlencode, is_valid_ipv4,
 	is_safe_iface, is_safe_dev, is_valid_mac, normalize_mac_colon,

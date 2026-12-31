@@ -129,7 +129,14 @@ return view.extend({
 						click: function () {
 							if (!confirm('确认无感删除虚拟线路 ' + l.iface + '？将清理其 MACVLAN 与 MWAN3 成员，不重启其他在线线路。')) return;
 							callLineDel(l.iface).then(function (r) {
-								if (r && r.ok) window.location.reload();
+								if (r && r.ok) {
+									if (r.warning) {
+										ui.addNotification(null, E('p', r.warning), 'warning');
+										window.setTimeout(function () { window.location.reload(); }, 2500);
+									} else {
+										window.location.reload();
+									}
+								}
 								else ui.addNotification(null, E('p', r?.error || '删除失败'), 'error');
 							});
 						}

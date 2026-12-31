@@ -8,7 +8,7 @@ import {
 	VERSION, STATE_FILE, PID_FILE, RUN_DIR, to_str, load_config, parse_json_safe,
 	resolve_iface_runtime, discover_base_device, full_account, find_slot_conflict,
 	rtnl_ipv4_rules, rtnl_addr_map, read_mwan3track_info,
-	is_safe_iface, is_valid_ipv4, is_valid_mac, try_lock, release_lock,
+	is_safe_iface, is_safe_dev, is_valid_ipv4, is_valid_mac, try_lock, release_lock,
 	atomic_write, exec_cmd, shell_quote, read_logs, log_msg, rand_int, delete_portal_rule
 } from '/usr/lib/campusnet/common.uc';
 import { set_secret, get_secret, has_secret, delete_secret, copy_secret, is_valid_secret } from '/usr/lib/campusnet/vault.uc';
@@ -23,6 +23,7 @@ import { detect_mwan3_table, sync_traffic, check_flow_offloading, get_cake_stats
 const PORTAL_RULE_FILE = RUN_DIR + '/portal_select.json';
 const PORTAL_LOCK_NAME = 'portal_select';
 const PORTAL_CLEANUP_BIN = '/usr/lib/campusnet/portal_cleanup.uc';
+const PORTAL_HELPER_PID_FILE = RUN_DIR + '/portal_cleanup.pid';
 
 // Shared with daemon.uc cleanup_expired_portal_rule(). Wait briefly because
 // the daemon only holds this lock for one `ip rule del` call.
@@ -35,11 +36,38 @@ function acquire_portal_lock() {
 	return null;
 }
 
-function notify_daemon(sig) {
-	let pid = trim(fs.readfile(PID_FILE) || '');
+function stop_previous_portal_helper() {
+	let pid = trim(fs.readfile(PORTAL_HELPER_PID_FILE) || '');
 	if (pid && match(pid, /^[0-9]+$/)) {
-		exec_cmd(`kill -${sig} ${pid}`);
+		let cmd = fs.readfile('/proc/' + pid + '/cmdline') || '';
+		// cmdline is NUL-separated and match() stops at the first NUL, so use index().
+		if (index(cmd, 'portal_cleanup.uc') >= 0) exec_cmd('kill ' + pid + ' 2>/dev/null');
 	}
+	fs.unlink(PORTAL_HELPER_PID_FILE);
+}
+
+// Resolve the live daemon PID. A stale PID file whose number has been recycled
+// by an unrelated process must never be signalled or reported as "running".
+function daemon_pid() {
+	let pid = trim(fs.readfile(PID_FILE) || '');
+	if (!pid || !match(pid, /^[0-9]+$/)) return '';
+	if (!fs.stat('/proc/' + pid)) return '';
+	let cmd = fs.readfile('/proc/' + pid + '/cmdline');
+	// /proc/<pid>/cmdline is NUL-separated and match() truncates at the first NUL,
+	// so the binary-safe index() is used to look for the daemon script path.
+	if (!cmd || index(cmd, 'daemon.uc') < 0) return '';
+	return pid;
+}
+
+function notify_daemon(sig) {
+	let pid = daemon_pid();
+	if (pid) exec_cmd(`kill -${sig} ${pid}`);
+}
+
+// NaN-safe integer range check (ucode int() returns NaN for non-numeric input).
+function valid_int(v, lo, hi) {
+	let n = int(v);
+	return n == n && n >= lo && n <= hi;
 }
 
 // Best-effort rollback after add_virtual_line() succeeded but persisting the
@@ -103,8 +131,7 @@ function build_account_summary(rows) {
 }
 
 function is_daemon_running() {
-	let pid = trim(fs.readfile(PID_FILE) || '');
-	return !!(pid && match(pid, /^[0-9]+$/) && fs.stat('/proc/' + pid));
+	return !!daemon_pid();
 }
 
 function build_status() {
@@ -402,8 +429,14 @@ if (method == 'status' || method == 'lines') {
 		},
 	});
 } else if (method == 'import_existing') {
+	let lk = try_lock('topology');
+	if (!lk) {
+		reply({ ok: false, error: '线路正在变更中，请稍后重试' });
+		exit(0);
+	}
 	let cfg = load_config();
 	let imported = import_existing_lines(cfg.globals);
+	release_lock(lk);
 	notify_daemon('HUP');
 	reply({ ok: true, imported, count: length(imported) });
 } else if (method == 'save_global') {
@@ -423,12 +456,42 @@ if (method == 'status' || method == 'lines') {
 	for (let r in ranges) {
 		let v = args[r[0]];
 		if (v != null) {
-			let n = int(v);
-			if (n != n || n < r[1] || n > r[2]) {
+			if (!valid_int(v, r[1], r[2])) {
 				reply({ ok: false, error: sprintf('%s需为 %d–%d 之间的整数', r[3], r[1], r[2]) });
 				exit(0);
 			}
 		}
+	}
+	// Reject invalid enum / address / device values instead of silently skipping them.
+	let enums = [
+		[ 'auth_protocol', [ 'portal_xor', 'acsetting_post', 'portal_plain' ], '认证协议' ],
+		[ 'macvlan_mode', [ 'vepa', 'private', 'bridge' ], 'MACVLAN 模式' ],
+		[ 'balance_mode', [ 'weighted_rr', 'mwan3_native' ], '均衡模式' ],
+		[ 'cake_diffserv', [ 'diffserv4', 'besteffort', 'diffserv3' ], 'CAKE 优先级调度模式' ],
+		[ 'cake_rtt', [ '30ms', '50ms', '100ms' ], 'CAKE 目标 RTT' ],
+	];
+	for (let e in enums) {
+		let v = args[e[0]];
+		if (v != null && index(e[1], v) < 0) {
+			reply({ ok: false, error: e[2] + '参数无效' });
+			exit(0);
+		}
+	}
+	if (args.portal != null && !is_valid_ipv4(args.portal)) {
+		reply({ ok: false, error: '认证门户 IP 无效' });
+		exit(0);
+	}
+	if (args.self_service_url != null && !match(trim(to_str(args.self_service_url)), /^https?:\/\//)) {
+		reply({ ok: false, error: '自服务系统地址需以 http:// 或 https:// 开头' });
+		exit(0);
+	}
+	if (args.base_iface != null && !is_safe_iface(args.base_iface)) {
+		reply({ ok: false, error: '主 WAN 逻辑接口名无效' });
+		exit(0);
+	}
+	if (args.base_device != null && trim(to_str(args.base_device)) != '' && !is_safe_dev(trim(to_str(args.base_device)))) {
+		reply({ ok: false, error: '主物理 WAN 设备名无效' });
+		exit(0);
 	}
 	let ctx = cursor();
 	if (args.portal != null && is_valid_ipv4(args.portal)) ctx.set('campusnet', 'main', 'portal', args.portal);
@@ -442,7 +505,7 @@ if (method == 'status' || method == 'lines') {
 	if (args.program_index != null) ctx.set('campusnet', 'main', 'program_index', trim(args.program_index));
 	if (args.page_index != null) ctx.set('campusnet', 'main', 'page_index', trim(args.page_index));
 	if (args.base_iface != null && is_safe_iface(args.base_iface)) ctx.set('campusnet', 'main', 'base_iface', args.base_iface);
-	if (args.base_device != null) ctx.set('campusnet', 'main', 'base_device', trim(args.base_device));
+	if (args.base_device != null) ctx.set('campusnet', 'main', 'base_device', trim(to_str(args.base_device)));
 	if (args.macvlan_mode != null && index([ 'vepa', 'private', 'bridge' ], args.macvlan_mode) >= 0)
 		ctx.set('campusnet', 'main', 'macvlan_mode', args.macvlan_mode);
 	if (args.enabled != null) ctx.set('campusnet', 'main', 'enabled', args.enabled ? '1' : '0');
@@ -467,9 +530,9 @@ if (method == 'status' || method == 'lines') {
 	if (args.require_https != null) ctx.set('campusnet', 'main', 'require_https', args.require_https ? '1' : '0');
 	ctx.commit('campusnet');
 	notify_daemon('HUP');
-	let cfg = load_config();
-	let t = sync_traffic(cfg);
-	reply({ ok: true, traffic: t });
+	// The daemon reloads config and owns traffic/CAKE sync after HUP; doing it
+	// here too would run `nft`/`tc` twice (and race with the daemon).
+	reply({ ok: true });
 } else if (method == 'save_line') {
 	let iface = args.iface;
 	if (!is_safe_iface(iface)) {
@@ -481,6 +544,15 @@ if (method == 'status' || method == 'lines') {
 	let next_acc = (args.account != null) ? trim(args.account) : (cur.account || '');
 	let next_isp = (args.isp != null && index([ 'telecom', 'cmcc', 'unicom', 'xyw', 'none' ], args.isp) >= 0) ? args.isp : (cur.isp || 'cmcc');
 	let next_term = (args.terminal != null && index([ 'desktop', 'mobile' ], args.terminal) >= 0) ? args.terminal : (cur.terminal || 'desktop');
+	let new_password = args.password != null ? to_str(args.password) : '';
+	if (new_password && !is_valid_secret(new_password)) {
+		reply({ ok: false, error: '密码格式无效（长度需为 1–128，且不能包含控制字符）' });
+		exit(0);
+	}
+	if (args.protocol != null && index([ '', 'portal_xor', 'acsetting_post', 'portal_plain' ], args.protocol) < 0) {
+		reply({ ok: false, error: '认证协议无效' });
+		exit(0);
+	}
 
 	let conflict = find_slot_conflict(cfg.lines, iface, next_acc, next_isp, next_term);
 	if (conflict) {
@@ -488,9 +560,28 @@ if (method == 'status' || method == 'lines') {
 		reply({ ok: false, error: sprintf('重复占用冲突: 账号 %s 的「%s」名额已被线路 %s 占用（学校限制每人 1 手机 + 1 电脑）', full_account(next_acc, next_isp), label, conflict.iface) });
 		exit(0);
 	}
-	let new_mac = args.mac != null ? trim(to_str(args.mac)) : '';
-	if (new_mac) {
-		if (!is_valid_mac(new_mac)) {
+	if (args.weight != null && !valid_int(args.weight, 1, 100)) {
+		reply({ ok: false, error: 'MWAN3 权重需为 1–100 之间的整数' });
+		exit(0);
+	}
+	if (args.down_mbit != null && !valid_int(args.down_mbit, 0, 10000)) {
+		reply({ ok: false, error: '下行 CAKE 带宽需为 0–10000 之间的整数（0 表示跟随全局默认）' });
+		exit(0);
+	}
+	if (args.up_mbit != null && !valid_int(args.up_mbit, 0, 10000)) {
+		reply({ ok: false, error: '上行 CAKE 带宽需为 0–10000 之间的整数（0 表示跟随全局默认）' });
+		exit(0);
+	}
+	// A provided `mac` means "change it": empty / malformed / unsupported must be
+	// reported instead of being silently ignored.
+	let mac_arg = args.mac != null ? trim(to_str(args.mac)) : null;
+	let new_mac = '';
+	if (mac_arg != null) {
+		if (!mac_arg) {
+			reply({ ok: false, error: 'MAC 地址不能为空（如需更换请填写新的 MAC 地址）' });
+			exit(0);
+		}
+		if (!is_valid_mac(mac_arg)) {
 			reply({ ok: false, error: 'MAC 地址格式无效' });
 			exit(0);
 		}
@@ -498,6 +589,7 @@ if (method == 'status' || method == 'lines') {
 			reply({ ok: false, error: '该线路使用物理接口，不支持通过本插件修改 MAC（仅本插件创建的 MACVLAN 虚拟线路支持）' });
 			exit(0);
 		}
+		new_mac = mac_arg;
 	}
 
 	let ctx = cursor();
@@ -512,9 +604,9 @@ if (method == 'status' || method == 'lines') {
 	ctx.set('campusnet', iface, 'isp', next_isp);
 	ctx.set('campusnet', iface, 'terminal', next_term);
 	if (args.protocol != null) ctx.set('campusnet', iface, 'protocol', args.protocol);
-	if (args.weight != null && int(args.weight) >= 1) ctx.set('campusnet', iface, 'weight', to_str(int(args.weight)));
-	if (args.down_mbit != null) ctx.set('campusnet', iface, 'down_mbit', args.down_mbit > 0 ? to_str(int(args.down_mbit)) : '');
-	if (args.up_mbit != null) ctx.set('campusnet', iface, 'up_mbit', args.up_mbit > 0 ? to_str(int(args.up_mbit)) : '');
+	if (args.weight != null) ctx.set('campusnet', iface, 'weight', to_str(int(args.weight)));
+	if (args.down_mbit != null) ctx.set('campusnet', iface, 'down_mbit', int(args.down_mbit) > 0 ? to_str(int(args.down_mbit)) : '');
+	if (args.up_mbit != null) ctx.set('campusnet', iface, 'up_mbit', int(args.up_mbit) > 0 ? to_str(int(args.up_mbit)) : '');
 	ctx.commit('campusnet');
 
 	if (new_mac) {
@@ -523,8 +615,8 @@ if (method == 'status' || method == 'lines') {
 			exit(0);
 		}
 	}
-	if (args.password != null && length(args.password) > 0) {
-		if (!set_secret(iface, args.password)) {
+	if (new_password) {
+		if (!set_secret(iface, new_password)) {
 			reply({ ok: false, error: '密码保存失败' });
 			exit(0);
 		}
@@ -533,7 +625,6 @@ if (method == 'status' || method == 'lines') {
 	log_msg('info', sprintf('[%s] 线路配置已更新 (%s / %s / %s)', iface, args.owner || cur.owner || '-', full_account(next_acc, next_isp), next_term));
 	reply({ ok: true });
 } else if (method == 'line_add') {
-	let cfg = load_config();
 	let acc = trim(args.account || '');
 	let isp = args.isp || 'cmcc';
 	let term = args.terminal == 'mobile' ? 'mobile' : 'desktop';
@@ -542,14 +633,43 @@ if (method == 'status' || method == 'lines') {
 		reply({ ok: false, error: '密码格式无效（长度需为 1–128，且不能包含控制字符）' });
 		exit(0);
 	}
+	if (index([ 'telecom', 'cmcc', 'unicom', 'xyw', 'none' ], isp) < 0) {
+		reply({ ok: false, error: '运营商参数无效' });
+		exit(0);
+	}
+	let mac_arg = args.mac != null ? trim(to_str(args.mac)) : '';
+	if (mac_arg && !is_valid_mac(mac_arg)) {
+		reply({ ok: false, error: 'MAC 地址格式无效' });
+		exit(0);
+	}
+	if (args.weight != null && !valid_int(args.weight, 1, 100)) {
+		reply({ ok: false, error: 'MWAN3 权重需为 1–100 之间的整数' });
+		exit(0);
+	}
+	if (args.down_mbit != null && !valid_int(args.down_mbit, 0, 10000)) {
+		reply({ ok: false, error: '下行 CAKE 带宽需为 0–10000 之间的整数（0 表示跟随全局默认）' });
+		exit(0);
+	}
+	if (args.up_mbit != null && !valid_int(args.up_mbit, 0, 10000)) {
+		reply({ ok: false, error: '上行 CAKE 带宽需为 0–10000 之间的整数（0 表示跟随全局默认）' });
+		exit(0);
+	}
+	let lk = try_lock('topology');
+	if (!lk) {
+		reply({ ok: false, error: '线路正在变更中，请稍后重试' });
+		exit(0);
+	}
+	let cfg = load_config();
 	let conflict = find_slot_conflict(cfg.lines, '', acc, isp, term);
 	if (conflict) {
 		let label = term == 'mobile' ? '手机端' : '电脑端';
+		release_lock(lk);
 		reply({ ok: false, error: sprintf('重复占用冲突: 账号 %s 的「%s」名额已被线路 %s 占用', full_account(acc, isp), label, conflict.iface) });
 		exit(0);
 	}
-	let r = add_virtual_line(cfg.globals, { weight: args.weight || 1, mac: args.mac || '' });
+	let r = add_virtual_line(cfg.globals, { weight: args.weight || 1, mac: mac_arg });
 	if (!r.ok) {
+		release_lock(lk);
 		reply(r);
 		exit(0);
 	}
@@ -569,31 +689,42 @@ if (method == 'status' || method == 'lines') {
 	ctx.commit('campusnet');
 	if (password && !set_secret(r.iface, password)) {
 		rollback_new_line(r.iface);
+		release_lock(lk);
 		reply({ ok: false, error: '密码保存失败，已回滚新建线路' });
 		exit(0);
 	}
+	release_lock(lk);
 	notify_daemon('HUP');
 	reply({ ok: true, iface: r.iface, dev: r.dev, mac: r.mac });
 } else if (method == 'pair_slot') {
 	// 1-click pairing: create companion desktop/mobile virtual line & copy encrypted secret server-side
+	let lk = try_lock('topology');
+	if (!lk) {
+		reply({ ok: false, error: '线路正在变更中，请稍后重试' });
+		exit(0);
+	}
 	let cfg = load_config();
 	let src = filter(cfg.lines, (l) => l.iface == args.src_iface)[0];
 	if (!src || !src.account) {
+		release_lock(lk);
 		reply({ ok: false, error: '源线路未配置账号' });
 		exit(0);
 	}
 	if (!has_secret(src.iface)) {
+		release_lock(lk);
 		reply({ ok: false, error: '源线路尚未保存密码，无法一键配对' });
 		exit(0);
 	}
 	let target_term = src.terminal == 'mobile' ? 'desktop' : 'mobile';
 	let conflict = find_slot_conflict(cfg.lines, '', src.account, src.isp, target_term);
 	if (conflict) {
+		release_lock(lk);
 		reply({ ok: false, error: '该账号的两个终端名额（电脑+手机）已全部占用' });
 		exit(0);
 	}
 	let r = add_virtual_line(cfg.globals, { weight: src.weight || 1 });
 	if (!r.ok) {
+		release_lock(lk);
 		reply(r);
 		exit(0);
 	}
@@ -615,17 +746,25 @@ if (method == 'status' || method == 'lines') {
 	let copied = copy_secret(src.iface, r.iface);
 	if (!copied) {
 		rollback_new_line(r.iface);
+		release_lock(lk);
 		reply({ ok: false, error: '凭据复制失败，已回滚新建线路，请先为源线路重新保存密码' });
 		exit(0);
 	}
+	release_lock(lk);
 	notify_daemon('HUP');
 	log_msg('info', sprintf('已为 %s (%s) 一键配对 %s 线路 %s (%s)', src.owner || '-', full_account(src.account, src.isp), target_term, r.iface, r.dev));
 	reply({ ok: true, iface: r.iface, dev: r.dev, terminal: target_term, secret_copied: true });
 } else if (method == 'line_delete') {
+	let lk = try_lock('topology');
+	if (!lk) {
+		reply({ ok: false, error: '线路正在变更中，请稍后重试' });
+		exit(0);
+	}
 	let cfg = load_config();
 	let iface = args.iface;
 	let r = delete_virtual_line(cfg.globals, iface);
 	if (!r.ok) {
+		release_lock(lk);
 		reply(r);
 		exit(0);
 	}
@@ -633,6 +772,7 @@ if (method == 'status' || method == 'lines') {
 	ctx.delete('campusnet', iface);
 	ctx.commit('campusnet');
 	delete_secret(iface);
+	release_lock(lk);
 	notify_daemon('HUP');
 	reply(r);
 } else if (method == 'login') {
@@ -856,10 +996,11 @@ if (method == 'status' || method == 'lines') {
 			} else {
 				let expires = time() + 1200;
 				let token = sprintf('%x%x%x', time(), rand_int(0x7fffffff), rand_int(0x7fffffff));
+				stop_previous_portal_helper();
 				atomic_write(PORTAL_RULE_FILE, sprintf('%J\n', { client, iface, table: tbl, portal: cfg.globals.portal, expires, token }), 0o600);
 				// Independent expiry fallback: still runs even if the daemon is stopped/crashed.
 				try {
-					exec_cmd('(sleep 1200; /usr/bin/ucode ' + shell_quote(PORTAL_CLEANUP_BIN) + ' ' + shell_quote(token) + ') </dev/null >/dev/null 2>&1 &');
+					exec_cmd('(/usr/bin/ucode ' + shell_quote(PORTAL_CLEANUP_BIN) + ' ' + shell_quote(token) + ' </dev/null >/dev/null 2>&1 & echo $! > ' + shell_quote(PORTAL_HELPER_PID_FILE) + ')');
 				} catch (e) {}
 				resp = { ok: true, table: tbl, portal: cfg.globals.portal, expires };
 			}
@@ -881,6 +1022,7 @@ if (method == 'status' || method == 'lines') {
 	}
 	let resp = null;
 	try {
+		stop_previous_portal_helper();
 		if (delete_portal_rule()) {
 			fs.unlink(PORTAL_RULE_FILE);
 			resp = { ok: true };
