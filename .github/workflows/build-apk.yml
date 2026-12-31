@@ -27,35 +27,37 @@ jobs:
     name: Build Native APK v3 (OpenWrt 25.12)
     needs: test
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     steps:
       - name: Checkout repository
         run: |
           git clone --depth 1 --branch "${{ github.ref_name }}" "${{ github.server_url }}/${{ github.repository }}.git" .
 
-      - name: Prepare OpenWrt feed layout
-        run: |
-          mkdir -p feed/luci-app-campusnet-ax6000
-          cp Makefile feed/luci-app-campusnet-ax6000/
-          cp -a root feed/luci-app-campusnet-ax6000/
-
-      - name: Build with OpenWrt 25.12 SDK
-        uses: openwrt/gh-action-sdk@v8
-        env:
-          ARCH: x86_64-openwrt-25.12
-          FEEDNAME: campusnet
-          PACKAGES: luci-app-campusnet-ax6000
-          INDEX: 0
-          FEED_DIR: ${{ github.workspace }}/feed
-          NO_SHFMT_CHECK: 1
-          NO_REFRESH_CHECK: 1
-
-      - name: Collect built APK
+      - name: Build native APK v3 with apk-tools 3 static
         run: |
           set -euo pipefail
-          mkdir -p dist
-          find bin/packages -type f -name 'luci-app-campusnet-ax6000*.apk' -exec cp -v {} dist/ \;
+          BASE="https://dl-cdn.alpinelinux.org/alpine/edge/main/x86_64"
+          PKG=$(curl -fsSL "$BASE/" | grep -oE 'apk-tools-static-3\.[0-9]+\.[0-9]+-r[0-9]+\.apk' | sort -Vu | tail -n 1)
+          if [ -z "$PKG" ]; then
+            echo "ERROR: could not find apk-tools-static 3.x in $BASE"
+            exit 1
+          fi
+          echo "Downloading $BASE/$PKG"
+          curl -fsSL "$BASE/$PKG" -o /tmp/apk-tools-static.apk
+          mkdir -p /tmp/apk-bin dist
+          tar -xzf /tmp/apk-tools-static.apk -C /tmp/apk-bin sbin/apk.static
+          APK_BIN=/tmp/apk-bin/sbin/apk.static
+          chmod +x "$APK_BIN"
+          "$APK_BIN" --version
+
+          VER=$(awk -F':=' '/^PKG_VERSION:=/{v=$2} /^PKG_RELEASE:=/{r=$2} END{print v "-r" r}' Makefile)
+          OUT="dist/luci-app-campusnet-ax6000-${VER}.apk"
+          APK="$APK_BIN" sh tools/pack-v3-on-router.sh "$OUT"
+
+          # Verify generated ADB (APK v3) archive structure
+          "$APK_BIN" adbdump "$OUT" | head -n 25
+          sha256sum "$OUT" > dist/SHA256SUMS.txt
           ls -lh dist/
-          sha256sum dist/*.apk > dist/SHA256SUMS.txt
           cat dist/SHA256SUMS.txt
 
       - name: Upload build artifact

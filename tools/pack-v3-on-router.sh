@@ -4,6 +4,7 @@
 set -eu
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
 OUT=${1:-"$ROOT/luci-app-campusnet-ax6000-3.0.3-r1-v3.apk"}
+APK=${APK:-apk}
 NAME=luci-app-campusnet-ax6000
 VER=3.0.3-r1
 DEPS="luci-base ucode ucode-mod-fs ucode-mod-uci ucode-mod-ubus ucode-mod-rtnl ucode-mod-uloop rpcd curl mwan3 firewall4 nftables kmod-macvlan kmod-ifb kmod-sched-core kmod-sched-cake tc-tiny"
@@ -21,7 +22,7 @@ printf '/etc/config/campusnet\n' > "$META/$NAME.conffiles"
 HASH=$(sha256sum "$WORK/etc/config/campusnet" | awk '{print $1}')
 printf '/etc/config/campusnet %s\n' "$HASH" > "$META/$NAME.conffiles_static"
 
-apk mkpkg \
+"$APK" mkpkg \
 	--info "name:$NAME" \
 	--info "version:$VER" \
 	--info "arch:noarch" \
