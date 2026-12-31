@@ -1,29 +1,9 @@
 'use strict';
 'require view';
-'require rpc';
 'require ui';
+'require view.campusnet.common as cn';
 
-var callLines = rpc.declare({ object: 'luci.campusnet', method: 'lines' });
-var callSaveLine = rpc.declare({
-	object: 'luci.campusnet', method: 'save_line',
-	params: ['iface', 'enabled', 'auto_reauth', 'owner', 'account', 'password', 'isp', 'terminal', 'protocol', 'mac', 'weight', 'down_mbit', 'up_mbit']
-});
-var callLineAdd = rpc.declare({
-	object: 'luci.campusnet', method: 'line_add',
-	params: ['owner', 'account', 'password', 'isp', 'terminal', 'mac', 'weight', 'down_mbit', 'up_mbit']
-});
-var callLineDel = rpc.declare({ object: 'luci.campusnet', method: 'line_delete', params: ['iface'] });
-var callImport = rpc.declare({ object: 'luci.campusnet', method: 'import_existing' });
-
-function makeInput(type, val, placeholder) {
-	return E('input', { type: type, class: 'cbi-input-text', value: val ?? '', placeholder: placeholder || '' });
-}
-
-function makeSelect(options, selected) {
-	return E('select', { class: 'cbi-input-select' }, options.map(function (o) {
-		return E('option', { value: o[0], selected: String(o[0]) === String(selected) ? '' : null }, o[1]);
-	}));
-}
+var api = cn.api;
 
 var ISPS = [
 	['cmcc', '移动 (@cmcc)'],
@@ -41,66 +21,150 @@ var PROTOS = [
 	['portal_plain', 'Portal GET (:801)'],
 ];
 
+var MAC_RE = /^[0-9A-Fa-f]{2}([:-]?[0-9A-Fa-f]{2}){5}$/;
+
+// ---------- validation (mirrors the rpcd rules so errors show before the call) ----------
+function secretError(value) {
+	if (!value) return '';
+	if (value.length > 128) return '密码长度不能超过 128 个字符';
+	for (var i = 0; i < value.length; i++) {
+		if (value.charCodeAt(i) < 32) return '密码不能包含控制字符';
+	}
+	return '';
+}
+
+function macError(value, ctx) {
+	if (!ctx.macEditable) return '';
+	var v = String(value == null ? '' : value).trim();
+	if (!v) return ctx.isNew ? '' : 'MAC 地址不能为空（如需更换请填写新的 MAC 地址）';
+	return MAC_RE.test(v) ? '' : 'MAC 地址格式无效';
+}
+
+function validate(values, ctx) {
+	return {
+		password: secretError(values.password),
+		mac: macError(values.mac, ctx),
+		weight: cn.intError('MWAN3 权重', values.weight, 1, 100),
+		down: cn.intError('下行 CAKE 带宽', values.down, 0, 10000),
+		up: cn.intError('上行 CAKE 带宽', values.up, 0, 10000)
+	};
+}
+
+function hasError(errors) {
+	for (var k in errors) {
+		if (errors[k]) return true;
+	}
+	return false;
+}
+
 return view.extend({
 	handleSaveApply: null,
 	handleSave: null,
 	handleReset: null,
 
-	load: function () { return callLines(); },
+	load: function () { return api.lines(); },
+
+	// Re-fetch and re-render the table only (no full page reload).
+	refresh: function () {
+		var self = this;
+		return api.lines().then(function (d) {
+			if (d && d.ok !== false) self.update(d);
+			return d;
+		});
+	},
 
 	openLineModal: function (line, isNew) {
-		var owner = makeInput('text', line ? (line.owner || '') : '', '如：本人 / 张三 / 室友A');
-		var acc = makeInput('text', line ? (line.account || '') : '', '校园网学号/账号');
-		var pw = makeInput('password', '', line && line.has_password ? '已保存（只写不读，留空不改）' : '请输入密码');
-		var isp = makeSelect(ISPS, line ? line.isp : 'cmcc');
-		var term = makeSelect(TERMS, line ? line.terminal : 'desktop');
-		var proto = makeSelect(PROTOS, line ? (line.protocol || '') : '');
-		var mac = makeInput('text', line ? (line.mac || '') : '', '留空自动生成随机 MAC');
-		var weight = makeInput('number', line ? line.weight : 1, '1');
-		var down = makeInput('number', line ? line.down_mbit : 50, '50');
-		var up = makeInput('number', line ? line.up_mbit : 50, '50');
+		var self = this;
+		var sys = (!isNew && this.data) ? (this.data.sys_ifaces || []).filter(function (s) { return s.iface === line.iface; })[0] : null;
+		// Only plugin-created MACVLAN lines can have their MAC changed here.
+		var ctx = { isNew: isNew, macEditable: isNew || !!(sys && sys.managed) };
+
+		var owner = cn.makeInput('text', line ? (line.owner || '') : '', '如：本人 / 张三 / 室友A');
+		var acc = cn.makeInput('text', line ? (line.account || '') : '', '校园网学号/账号');
+		var pw = cn.makeInput('password', '', line && line.has_password ? '已保存（只写不读，留空不改）' : '请输入密码');
+		var isp = cn.makeSelect(ISPS, line ? line.isp : 'cmcc');
+		var term = cn.makeSelect(TERMS, line ? line.terminal : 'desktop');
+		var proto = cn.makeSelect(PROTOS, line ? (line.protocol || '') : '');
+		var mac = cn.makeInput('text', line ? (line.mac || '') : '', isNew ? '留空自动生成随机 MAC' : '例如 02:ca:12:34:56:78');
+		var weight = cn.makeInput('number', line ? line.weight : 1, '1');
+		var down = cn.makeInput('number', line ? line.down_mbit : 50, '50');
+		var up = cn.makeInput('number', line ? line.up_mbit : 50, '50');
 		var enabled = E('input', { type: 'checkbox', checked: !line || line.enabled ? '' : null });
 		var auto = E('input', { type: 'checkbox', checked: !line || line.auto_reauth ? '' : null });
 
+		weight.min = 1; weight.max = 100;
+		down.min = 0; down.max = 10000;
+		up.min = 0; up.max = 10000;
+		if (!ctx.macEditable) mac.disabled = true;
+
+		var errs = {
+			password: E('div', { class: 'cn-err-text' }, ''),
+			mac: E('div', { class: 'cn-err-text' }, ''),
+			weight: E('div', { class: 'cn-err-text' }, ''),
+			down: E('div', { class: 'cn-err-text' }, ''),
+			up: E('div', { class: 'cn-err-text' }, '')
+		};
+
+		var read = function () {
+			return {
+				owner: owner.value.trim(), account: acc.value.trim(), password: pw.value,
+				isp: isp.value, terminal: term.value, protocol: proto.value,
+				mac: mac.value.trim(), weight: weight.value.trim(), down: down.value.trim(), up: up.value.trim()
+			};
+		};
+		var showErrors = function (errors) {
+			for (var k in errs) errs[k].textContent = errors[k] || '';
+		};
+		var liveValidate = function () { showErrors(validate(read(), ctx)); };
+
+		[owner, acc, pw, mac, weight, down, up].forEach(function (el) { el.addEventListener('input', liveValidate); });
+		[isp, term, proto].forEach(function (el) { el.addEventListener('change', liveValidate); });
+
 		ui.showModal(isNew ? '新增虚拟线路 (MACVLAN)' : ('编辑线路: ' + line.iface), [
-			E('div', { class: 'cbi-value' }, [E('label', { class: 'cbi-value-title' }, '归属人 / 备注'), E('div', { class: 'cbi-value-field' }, owner)]),
-			E('div', { class: 'cbi-value' }, [E('label', { class: 'cbi-value-title' }, '校园网账号'), E('div', { class: 'cbi-value-field' }, acc)]),
-			E('div', { class: 'cbi-value' }, [E('label', { class: 'cbi-value-title' }, '密码 (只写不读)'), E('div', { class: 'cbi-value-field' }, pw)]),
-			E('div', { class: 'cbi-value' }, [E('label', { class: 'cbi-value-title' }, '运营商'), E('div', { class: 'cbi-value-field' }, isp)]),
-			E('div', { class: 'cbi-value' }, [E('label', { class: 'cbi-value-title' }, '终端类型（每人限 1电脑+1手机）'), E('div', { class: 'cbi-value-field' }, term)]),
-			isNew ? E('span') : E('div', { class: 'cbi-value' }, [E('label', { class: 'cbi-value-title' }, '认证协议'), E('div', { class: 'cbi-value-field' }, proto)]),
-			E('div', { class: 'cbi-value' }, [E('label', { class: 'cbi-value-title' }, 'MAC 地址（可选锁定）'), E('div', { class: 'cbi-value-field' }, mac)]),
-			E('div', { class: 'cbi-value' }, [E('label', { class: 'cbi-value-title' }, 'MWAN3 权重'), E('div', { class: 'cbi-value-field' }, weight)]),
-			E('div', { class: 'cbi-value' }, [E('label', { class: 'cbi-value-title' }, '下行 CAKE (Mbps)'), E('div', { class: 'cbi-value-field' }, down)]),
-			E('div', { class: 'cbi-value' }, [E('label', { class: 'cbi-value-title' }, '上行 CAKE (Mbps)'), E('div', { class: 'cbi-value-field' }, up)]),
-			isNew ? E('span') : E('div', { class: 'cbi-value' }, [E('label', { class: 'cbi-value-title' }, '启用认证 / 自动重连'), E('div', { class: 'cbi-value-field' }, [enabled, ' 启用  ', auto, ' 自动重连'])]),
+			cn.field('归属人 / 备注', owner),
+			cn.field('校园网账号', acc),
+			cn.field('密码 (只写不读)', pw, '留空表示不修改；长度 1–128，不能包含控制字符', errs.password),
+			cn.field('运营商', isp),
+			cn.field('终端类型（每人限 1电脑+1手机）', term),
+			isNew ? E('span') : cn.field('认证协议', proto),
+			cn.field('MAC 地址（可选锁定）', mac,
+				ctx.macEditable ? (isNew ? '留空自动生成随机 MAC' : '修改后立即生效，不能为空') : '该线路使用物理接口，不支持通过本插件修改 MAC',
+				errs.mac),
+			cn.field('MWAN3 权重', weight, '1–100', errs.weight),
+			cn.field('下行 CAKE (Mbps)', down, '0–10000，0 表示跟随全局默认', errs.down),
+			cn.field('上行 CAKE (Mbps)', up, '0–10000，0 表示跟随全局默认', errs.up),
+			isNew ? E('span') : E('div', { class: 'cbi-value' }, [
+				E('label', { class: 'cbi-value-title' }, '启用认证 / 自动重连'),
+				E('div', { class: 'cbi-value-field' }, [enabled, ' 启用  ', auto, ' 自动重连'])
+			]),
 			E('div', { class: 'right' }, [
 				E('button', { class: 'btn', click: ui.hideModal }, '取消'),
 				' ',
 				E('button', {
 					class: 'btn cbi-button-save',
-					click: function () {
-						var p;
-						if (isNew) {
-							p = callLineAdd(owner.value.trim(), acc.value.trim(), pw.value, isp.value, term.value,
-								mac.value.trim(), parseInt(weight.value, 10) || 1,
-								parseInt(down.value, 10) || 50, parseInt(up.value, 10) || 50);
-						} else {
-							p = callSaveLine(line.iface, !!enabled.checked, !!auto.checked,
-								owner.value.trim(), acc.value.trim(),
-								pw.value ? pw.value : null,
-								isp.value, term.value, proto.value,
-								mac.value.trim() !== (line.mac || '') ? mac.value.trim() : null,
-								parseInt(weight.value, 10) || 1, parseInt(down.value, 10) || 50, parseInt(up.value, 10) || 50);
-						}
-						p.then(function (r) {
+					click: function (ev) {
+						var v = read();
+						var errors = validate(v, ctx);
+						showErrors(errors);
+						if (hasError(errors)) return;
+
+						var p = isNew
+							? api.lineAdd(v.owner, v.account, v.password, v.isp, v.terminal, ctx.macEditable ? v.mac : '',
+								Number(v.weight), Number(v.down), Number(v.up))
+							: api.saveLine(line.iface, !!enabled.checked, !!auto.checked,
+								v.owner, v.account, v.password ? v.password : null,
+								v.isp, v.terminal, v.protocol,
+								(ctx.macEditable && v.mac !== (line.mac || '')) ? v.mac : null,
+								Number(v.weight), Number(v.down), Number(v.up));
+
+						cn.run(ev.currentTarget, p, {
+							ok: function (r) { return isNew ? ('已新增线路 ' + r.iface + ' (' + r.dev + ')') : ('已保存 ' + line.iface); },
+							fail: '保存失败'
+						}).then(function (r) {
+							// Keep the modal open on failure so the reported problem can be fixed.
+							if (!cn.isOk(r)) return;
 							ui.hideModal();
-							if (r && r.ok) {
-								ui.addNotification(null, E('p', isNew ? ('已新增线路 ' + r.iface + ' (' + r.dev + ')') : ('已保存 ' + line.iface)));
-								window.location.reload();
-							} else {
-								ui.addNotification(null, E('p', '操作失败: ' + (r?.error || '未知错误')), 'error');
-							}
+							self.refresh();
 						});
 					}
 				}, isNew ? '创建并加入聚合' : '保存')
@@ -108,62 +172,78 @@ return view.extend({
 		]);
 	},
 
-	render: function (data) {
+	rows: function (data) {
 		var self = this;
-		var rows = (data.lines || []).map(function (l) {
+		var lines = data.lines || [];
+		if (!lines.length) {
+			return E('tr', { class: 'tr' }, E('td', { class: 'td', colspan: '6' }, '暂无线路'));
+		}
+		return lines.map(function (l) {
 			var isMain = l.iface === (data.globals?.base_iface || 'wan');
-			var termPill = E('span', {
-				style: 'display:inline-block;padding:2px 8px;border-radius:10px;font-size:12px;color:#fff;background:' +
-					(l.terminal === 'mobile' ? '#7c3aed' : '#0284c7')
-			}, l.terminal === 'mobile' ? '📱 手机' : '💻 电脑');
+			var termPill = cn.terminalBadge(l.terminal);
 			return E('tr', { class: 'tr' }, [
-				E('td', { class: 'td' }, [E('strong', {}, l.iface + (isMain ? ' (主口)' : '')), E('div', { style: 'font-size:11px;opacity:.7' }, (l.dev || '自动') + (l.mac ? ' · ' + l.mac : ''))]),
+				E('td', { class: 'td' }, [
+					E('strong', {}, l.iface + (isMain ? ' (主口)' : '')),
+					E('div', { class: 'cn-muted' }, (l.dev || '自动') + (l.mac ? ' · ' + l.mac : ''))
+				]),
 				E('td', { class: 'td' }, E('strong', {}, l.owner || '未备注')),
-				E('td', { class: 'td' }, [(l.account_full || '未设置'), E('div', { style: 'font-size:11px;opacity:.7' }, l.has_password ? '密码已加密保存' : '尚未设置密码')]),
+				E('td', { class: 'td' }, [
+					l.account_full || '未设置',
+					E('div', { class: 'cn-muted' }, l.has_password ? '密码已加密保存' : '尚未设置密码')
+				]),
 				E('td', { class: 'td' }, termPill),
 				E('td', { class: 'td' }, 'w' + l.weight + ' · ' + l.down_mbit + '/' + l.up_mbit + 'M'),
-				E('td', { class: 'td' }, E('div', { style: 'display:flex;gap:6px' }, [
+				E('td', { class: 'td' }, E('div', { class: 'cn-actions' }, [
 					E('button', { class: 'btn cbi-button-edit', click: function () { self.openLineModal(l, false); } }, '编辑'),
 					isMain ? E('span') : E('button', {
 						class: 'btn cbi-button-remove',
-						click: function () {
+						click: function (ev) {
 							if (!confirm('确认无感删除虚拟线路 ' + l.iface + '？将清理其 MACVLAN 与 MWAN3 成员，不重启其他在线线路。')) return;
-							callLineDel(l.iface).then(function (r) {
-								if (r && r.ok) {
-									if (r.warning) {
-										ui.addNotification(null, E('p', r.warning), 'warning');
-										window.setTimeout(function () { window.location.reload(); }, 2500);
-									} else {
-										window.location.reload();
-									}
-								}
-								else ui.addNotification(null, E('p', r?.error || '删除失败'), 'error');
+							cn.run(ev.currentTarget, api.lineDelete(l.iface), {
+								ok: '已删除线路 ' + l.iface,
+								fail: '删除失败'
+							}).then(function (r) {
+								if (!cn.isOk(r)) return;
+								if (r.warning) ui.addNotification(null, E('p', r.warning), 'warning');
+								self.refresh();
 							});
 						}
 					}, '删除')
 				]))
 			]);
 		});
+	},
 
-		return E('div', { class: 'cbi-map' }, [
+	update: function (data) {
+		this.data = data;
+		cn.fill(this.refs.body, this.rows(data));
+	},
+
+	render: function (data) {
+		cn.init();
+		var self = this;
+		this.data = data;
+		this.refs = { body: E('tbody') };
+
+		var root = E('div', { class: 'cbi-map' }, [
 			E('h2', {}, '线路与认证管理'),
 			E('div', { class: 'cbi-map-descr' }, '系统自动校验每人「1 台电脑 + 1 台手机」名额，阻止同一账号+终端重复绑定导致互踢。密码采用只写不读加密保存。'),
-			E('div', { style: 'margin:12px 0;display:flex;gap:8px;flex-wrap:wrap' }, [
+			E('div', { class: 'cn-toolbar' }, [
 				E('button', { class: 'btn cbi-button-add', click: function () { self.openLineModal(null, true); } }, '＋ 新增虚拟线路'),
 				E('button', {
 					class: 'btn cbi-button-action',
-					click: function () {
-						callImport().then(function (r) {
-							if (r && r.ok) {
-								ui.addNotification(null, E('p', r.count ? ('已导入现有线路: ' + r.imported.join(', ')) : '没有发现需要导入的新 MWAN3 线路'));
-								if (r.count) window.location.reload();
-							}
+					click: function (ev) {
+						cn.run(ev.currentTarget, api.importExisting(), {
+							ok: function (r) { return r.count ? ('已导入现有线路: ' + r.imported.join(', ')) : '没有发现需要导入的新 MWAN3 线路'; },
+							fail: '导入失败'
+						}).then(function (r) {
+							if (cn.isOk(r) && r.count) self.refresh();
 						});
 					}
 				}, '一键导入已有 MWAN3 线路')
 			]),
 			E('div', { class: 'cbi-section' }, [
-				E('table', { class: 'table' }, [
+				E('div', { class: 'cn-table-wrap' }, E('table', { class: 'table' }, [
 					E('tr', { class: 'tr table-titles' }, [
 						E('th', { class: 'th' }, '接口 / 设备 / MAC'),
 						E('th', { class: 'th' }, '归属人'),
@@ -172,9 +252,12 @@ return view.extend({
 						E('th', { class: 'th' }, '权重 / 上下行 CAKE'),
 						E('th', { class: 'th' }, '操作')
 					]),
-					...rows
-				])
+					this.refs.body
+				]))
 			])
 		]);
+
+		this.update(data);
+		return root;
 	}
 });

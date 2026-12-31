@@ -1,10 +1,10 @@
-"""Offline verification suite for campusnet-ax6000 v3.0.10."""
+"""Offline verification suite for campusnet-ax6000 v3.0.11."""
 import base64, hashlib, io, json, re, tarfile, zlib
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
-EXPECTED_VERSION = '3.0.10'
-EXPECTED_PKGVER = '3.0.10-r1'
+EXPECTED_VERSION = '3.0.11'
+EXPECTED_PKGVER = '3.0.11-r1'
 
 
 def xor_hex(s, key=0x29):
@@ -234,6 +234,7 @@ def test_apk_package_structure():
             'www/luci-static/resources/view/campusnet/overview.js',
             'www/luci-static/resources/view/campusnet/lines.js',
             'www/luci-static/resources/view/campusnet/settings.js',
+            'www/luci-static/resources/view/campusnet/common.js',
         ):
             assert must_have in names, must_have
         for exec_path in (
@@ -433,7 +434,10 @@ def test_v307_runtime_and_security_hardening():
     assert 'release_lock(lk);' in pc
 
     ov = (ROOT / 'root/www/luci-static/resources/view/campusnet/overview.js').read_text(encoding='utf-8')
-    assert 'if (r && r.ok === false)' in ov
+    # clear_portal failures must be surfaced: inline check or the shared graded notifier
+    cn_js = (ROOT / 'root/www/luci-static/resources/view/campusnet/common.js').read_text(encoding='utf-8')
+    assert 'if (r && r.ok === false)' in ov or 'return !!(r && r.ok !== false && !r.error);' in cn_js
+    assert 'api.clearPortal()' in ov
 
     ld = (ROOT / 'tools/landrop/landrop.uc').read_text(encoding='utf-8')
     assert 'socket.SO_RCVTIMEO, 30' in ld
@@ -496,7 +500,8 @@ def test_v308_input_and_rule_verification():
     assert 'min: 15, max: 3600' in js
     assert 'g.jitter_max != null ? g.jitter_max : 12' in js
     assert 'isNaN(parseInt(jitter.value, 10)) ? 12 : parseInt(jitter.value, 10)' in js
-    assert "保存失败: ' + (r && r.error ? r.error : '未知错误')" in js
+    # save failures are surfaced by the shared graded notifier (cn.run)
+    assert "保存失败: ' + (r && r.error ? r.error : '未知错误')" in js or 'cn.run(ev.currentTarget, api.saveGlobal(' in js
 
 
 def test_v309_status_hotpath_children_and_secret_rollback():
@@ -619,7 +624,9 @@ def test_v310_log_lock_helper_lifecycle_and_shared_curl():
     assert "grep -q 'daemon\\.uc'" in init
     lj = (ROOT / 'root/www/luci-static/resources/view/campusnet/lines.js').read_text(encoding='utf-8')
     assert "ui.addNotification(null, E('p', r.warning), 'warning');" in lj
-    assert 'window.setTimeout(function () { window.location.reload(); }, 2500);' in lj
+    # the warning stays visible because deletion now refreshes the table locally
+    # instead of reloading the page after a delay
+    assert 'window.setTimeout(function () { window.location.reload(); }, 2500);' in lj or 'self.refresh();' in lj
 
     pc = (ROOT / 'root/usr/lib/campusnet/portal_cleanup.uc').read_text(encoding='utf-8')
     assert 'const PORTAL_HELPER_PID_FILE = RUN_DIR' in pc
@@ -649,6 +656,260 @@ def test_v310_log_lock_helper_lifecycle_and_shared_curl():
     assert 'test_runtime_behavior.uc' in (ROOT / 'README.md').read_text(encoding='utf-8')
 
 
+def test_frontend_shared_module():
+    view = ROOT / 'root/www/luci-static/resources/view/campusnet'
+    cm = (view / 'common.js').read_text(encoding='utf-8')
+    # LuCI's loader requires a class; views get an instance as `cn`.
+    assert cm.startswith("'use strict';\n'require rpc';\n'require ui';\n'require baseclass';")
+    assert 'return baseclass.extend({' in cm
+    for fn in (
+        'function init()',
+        'function fmtBytes(n)',
+        'function fmtRate(mbps)',
+        'function fmtUptime(sec)',
+        'function terminalBadge(term)',
+        'function statusBadge(st)',
+        'function notify(msg, kind)',
+        'function isOk(r)',
+        'function notifyResult(r, okMsg, failMsg)',
+        'function run(btn, promise, opts)',
+        'function field(label, el, desc, err)',
+        'function makeInput(type, val, placeholder)',
+        'function makeSelect(options, selected)',
+    ):
+        assert fn in cm, fn
+    for export in ('api: api', 'init: init', 'fmtBytes: fmtBytes', 'statusBadge: statusBadge',
+                   'notifyResult: notifyResult', 'run: run', 'field: field', 'makeInput: makeInput',
+                   'makeSelect: makeSelect'):
+        assert export in cm, export
+    methods = re.findall(r"method: '([a-z_]+)'", cm)
+    assert sorted(methods) == sorted([
+        'status', 'lines', 'logs', 'diagnose', 'diag_bundle', 'import_existing', 'save_global',
+        'save_line', 'line_add', 'line_delete', 'pair_slot', 'login', 'logout', 'self_online',
+        'kick_session', 'kick_and_login', 'pause_line', 'resume_line', 'renew_dhcp', 'login_all',
+        'traffic_sync', 'select_portal', 'clear_portal',
+    ]), methods
+    assert "object: OBJ, method: 'save_global'" in cm
+    assert "'auto_dhcp_recover', 'jitter_max', 'fail_threshold', 'max_backoff', 'require_https', 'enabled']" in cm
+    for cls in ('.cn-badge{', '.cn-st-ok{', '.cn-grid{', '.cn-card{', '.cn-actions{', '.cn-pre{', '.cn-diag{'):
+        assert cls in cm, cls
+    assert "if (document.getElementById(STYLE_ID)) return;" in cm
+
+    for page in ('overview.js', 'lines.js', 'settings.js'):
+        txt = (view / page).read_text(encoding='utf-8')
+        assert "'require view.campusnet.common as cn';" in txt, page
+        assert 'var api = cn.api;' in txt, page
+        assert 'cn.init();' in txt, page
+        assert 'rpc.declare(' not in txt, page
+        assert "'require rpc';" not in txt, page
+        assert 'function fmtBytes(' not in txt and 'function statusBadge(' not in txt, page
+        assert 'function makeInput(' not in txt and 'function field(' not in txt, page
+
+    ov = (view / 'overview.js').read_text(encoding='utf-8')
+    assert "E('div', { class: 'cn-grid' }, [" in ov
+    assert "class: 'cbi-section cn-card'" in ov
+    assert "class: 'cn-card-label'" in ov
+    assert "class: 'cn-actions'" in ov
+    assert 'cn.terminalBadge(l.online_terminal || l.terminal)' in ov
+    assert 'cn.statusBadge(l.auth_status)' in ov
+
+    lj = (view / 'lines.js').read_text(encoding='utf-8')
+    assert 'var termPill = cn.terminalBadge(l.terminal);' in lj
+    assert "class: 'cn-toolbar'" in lj
+    assert 'cn.makeInput(' in lj and 'cn.makeSelect(' in lj
+
+    sj = (view / 'settings.js').read_text(encoding='utf-8')
+    assert 'cn.field(' in sj
+    assert 'function diagTable(items)' in sj
+    assert "(it.ok ? 'cn-st-ok' : 'cn-st-warn')" in sj
+    assert "class: 'cn-pre'" in sj
+
+    readme = (ROOT / 'README.md').read_text(encoding='utf-8')
+    assert 'common.js' in readme
+
+
+def test_frontend_overview_incremental():
+    view = ROOT / 'root/www/luci-static/resources/view/campusnet'
+    ov = (view / 'overview.js').read_text(encoding='utf-8')
+    cm = (view / 'common.js').read_text(encoding='utf-8')
+
+    # skeleton built once, payload-driven updates instead of a full redraw
+    assert 'build: function (container)' in ov
+    assert 'update: function (data)' in ov
+    assert 'this.build(container);' in ov and 'this.update(data);' in ov
+    assert 'this.update(fresh);' in ov
+    assert "container.innerHTML = '';" not in ov
+    assert 'var sig = JSON.stringify(data);' in ov
+    assert 'if (sig === refs.lastSig) return;' in ov
+    assert 'cn.setText(refs.title' in ov and 'cn.setText(refs.online' in ov
+    assert 'cn.fill(refs.alerts, buildAlerts(data));' in ov
+    assert 'cn.fill(refs.accBody, accountRows(accounts));' in ov
+
+    # cell-level incremental rows
+    assert 'var LINE_CELLS = [' in ov
+    assert 'function newLineRow(iface)' in ov
+    assert 'function syncLineRow(row, l)' in ov
+    assert 'if (row.sigs[i] === sig) continue;' in ov
+    assert 'function syncLines(refs, lines)' in ov
+    assert "E('td', { class: 'td', colspan: '8' }, '暂无线路')" in ov
+    assert 'row.data = l;' in ov
+
+    # button state + graded notifications
+    assert ov.count('cn.run(') >= 8
+    assert 'cn.run(ev.currentTarget, api.login(d.iface)' in ov
+    assert 'cn.run(ev.currentTarget, api.clearPortal()' in ov
+    assert 'cn.run(ev.currentTarget, api.loginAll()' in ov
+    assert 'cn.run(ev.currentTarget, api.trafficSync()' in ov
+
+    # portal routing: validated modal instead of prompt()
+    assert 'prompt(' not in re.sub(r'//[^\n]*', '', ov)
+    assert 'function openPortalModal(iface)' in ov
+    assert 'if (!cn.isIPv4(ip)) {' in ov
+    assert "err.textContent = '请输入有效的 IPv4 地址（例如 192.168.1.100）';" in ov
+
+    # narrow screens
+    assert "class: 'cn-table-wrap'" in ov
+    assert '.cn-table-wrap{overflow-x:auto}' in cm
+    assert '@media (max-width:720px)' in cm
+
+    # shared helpers used by the page
+    for fn in ('function isIPv4(s)', 'function fill(el, nodes)', 'function setText(el, text)'):
+        assert fn in cm, fn
+    assert "notify((r && (r.error || r.msg)) || failMsg || '操作失败', 'error');" in cm
+    assert 'isIPv4: isIPv4' in cm and 'fill: fill' in cm and 'setText: setText' in cm
+
+
+def test_frontend_lines_form_validation():
+    view = ROOT / 'root/www/luci-static/resources/view/campusnet'
+    lj = (view / 'lines.js').read_text(encoding='utf-8')
+    cm = (view / 'common.js').read_text(encoding='utf-8')
+
+    # local refresh instead of a full page reload
+    assert 'refresh: function ()' in lj
+    assert 'update: function (data)' in lj
+    assert 'return api.lines().then(function (d) {' in lj
+    assert 'window.location.reload()' not in lj
+    assert 'window.setTimeout' not in lj
+
+    # client-side validation mirroring the rpcd rules
+    for fn in (
+        'function secretError(value)',
+        'function macError(value, ctx)',
+        'function validate(values, ctx)',
+        'function hasError(errors)',
+    ):
+        assert fn in lj, fn
+    assert 'function intError(label, value, lo, hi)' in cm
+    assert 'intError: intError' in cm
+    assert 'var MAC_RE = /^[0-9A-Fa-f]{2}([:-]?[0-9A-Fa-f]{2}){5}$/;' in lj
+    assert "return ctx.isNew ? '' : 'MAC 地址不能为空（如需更换请填写新的 MAC 地址）';" in lj
+    assert "return MAC_RE.test(v) ? '' : 'MAC 地址格式无效';" in lj
+    assert "cn.intError('MWAN3 权重', values.weight, 1, 100)" in lj
+    assert "cn.intError('下行 CAKE 带宽', values.down, 0, 10000)" in lj
+    assert "cn.intError('上行 CAKE 带宽', values.up, 0, 10000)" in lj
+    assert 'if (hasError(errors)) return;' in lj
+    assert "el.addEventListener('input', liveValidate)" in lj
+    assert "el.addEventListener('change', liveValidate)" in lj
+
+    # MAC is editable only for plugin-managed MACVLAN lines
+    assert 'var ctx = { isNew: isNew, macEditable: isNew || !!(sys && sys.managed) };' in lj
+    assert 'if (!ctx.macEditable) mac.disabled = true;' in lj
+    assert "'该线路使用物理接口，不支持通过本插件修改 MAC'" in lj
+    assert "(ctx.macEditable && v.mac !== (line.mac || '')) ? v.mac : null" in lj
+
+    # save / delete / import go through cn.run; the modal stays open on failure
+    assert lj.count('cn.run(') >= 3
+    assert 'cn.run(ev.currentTarget, api.lineDelete(l.iface)' in lj
+    assert 'cn.run(ev.currentTarget, api.importExisting()' in lj
+    assert 'if (!cn.isOk(r)) return;' in lj
+    assert 'ui.hideModal();' in lj and 'self.refresh();' in lj
+    assert "E('td', { class: 'td', colspan: '6' }, '暂无线路')" in lj
+
+    # shared field() accepts an inline error node
+    assert 'function field(label, el, desc, err)' in cm
+    assert "err || ''" in cm
+
+
+def test_frontend_settings_form():
+    view = ROOT / 'root/www/luci-static/resources/view/campusnet'
+    sj = (view / 'settings.js').read_text(encoding='utf-8')
+
+    # field-level validation mirroring rpcd save_global
+    for fn in (
+        'function portalError(v)',
+        'function urlError(v)',
+        'function ifaceError(v)',
+        'function devError(v)',
+        'function hasError(errors)',
+    ):
+        assert fn in sj, fn
+    assert "return cn.isIPv4(v) ? '' : '认证门户 IP 无效';" in sj
+    assert "return /^https?:\\/\\//.test(v) ? '' : '自服务系统地址需以 http:// 或 https:// 开头';" in sj
+    assert 'return /^[A-Za-z0-9_]{1,32}$/.test(v) ?' in sj
+    assert "return (v === '' || /^[A-Za-z0-9_.-]{1,32}$/.test(v)) ? '' :" in sj
+    for call in (
+        "cn.intError('端口', pport.value, 1, 65535)",
+        "cn.intError('默认带宽', downM.value, 1, 10000)",
+        "cn.intError('巡检周期', interval.value, 10, 3600)",
+        "cn.intError('并发探测线程数', maxPar.value, 1, 8)",
+        "cn.intError('错峰抖动上限', jitter.value, 0, 120)",
+        "cn.intError('掉线确认阈值', failTh.value, 1, 10)",
+        "cn.intError('最大退避时间', backoff.value, 15, 3600)",
+    ):
+        assert call in sj, call
+    assert 'if (hasError(errors)) return;' in sj
+    assert "el.addEventListener('input', liveValidate)" in sj
+
+    # save goes through cn.run and keeps the 27 positional arguments
+    assert 'cn.run(ev.currentTarget, api.saveGlobal(' in sj
+    assert "{ ok: '设置已保存并同步', fail: '保存失败' }" in sj
+    assert 'isNaN(parseInt(jitter.value, 10)) ? 12 : parseInt(jitter.value, 10)' in sj
+
+    # structured diagnostics
+    assert 'function diagTable(items)' in sj
+    assert "'通过 ' + okCount + ' / ' + items.length + ' 项'" in sj
+    assert 'cn.fill(diagBox, diagTable(r.items || []));' in sj
+    assert "cn.run(ev.currentTarget, api.diagnose(), { fail: '诊断失败' })" in sj
+    assert "cn.run(ev.currentTarget, api.diagBundle(), { fail: '导出失败' })" in sj
+
+    # logs: level filter, refresh and line cap
+    assert "var LOG_LEVELS = [['all', '全部'], ['warn', '仅警告与错误']];" in sj
+    assert 'var MAX_LOG_LINES = 500;' in sj
+    assert 'logState.all.filter(function (l) { return /\\[(WARN|ERROR)\\]/.test(l); })' in sj
+    assert "cn.run(ev.currentTarget, api.logs(), { fail: '读取日志失败' })" in sj
+    assert "cn.setText(logCount, '显示 ' + rows.length + ' / ' + logState.all.length + ' 行');" in sj
+    assert 'levelSel.addEventListener(\'change\', function () {' in sj
+
+
+def test_frontend_rpc_contract():
+    view = ROOT / 'root/www/luci-static/resources/view/campusnet'
+    cm = (view / 'common.js').read_text(encoding='utf-8')
+    rpcd = (ROOT / 'root/usr/libexec/rpcd/luci.campusnet').read_text(encoding='utf-8')
+    acl = json.loads((ROOT / 'root/usr/share/rpcd/acl.d/luci-app-campusnet.json').read_text(encoding='utf-8'))
+
+    key_to_method = dict(re.findall(r"([A-Za-z]+): rpc\.declare\(\{\s*object: OBJ, method: '([a-z_]+)'", cm))
+    assert len(key_to_method) == 23, key_to_method
+
+    methods_block = rpcd.split('const methods = {')[1].split('\n};')[0]
+    rpcd_methods = set(re.findall(r'^\t([a-z_]+)\s*:', methods_block, re.M))
+    entry = acl['luci-app-campusnet']
+    acl_methods = set(entry['read']['ubus']['luci.campusnet']) | set(entry['write']['ubus']['luci.campusnet'])
+    assert set(key_to_method.values()) == rpcd_methods
+    assert rpcd_methods <= acl_methods
+
+    used = set()
+    for page in ('overview.js', 'lines.js', 'settings.js'):
+        txt = (view / page).read_text(encoding='utf-8')
+        used |= set(re.findall(r'\bapi\.([A-Za-z]+)\(', txt))
+        assert 'rpc.declare(' not in txt, page
+    assert used, 'no api.* calls found'
+    assert used <= set(key_to_method), used - set(key_to_method)
+
+    # no page reloads any more: mutations refresh locally
+    for page in ('overview.js', 'lines.js', 'settings.js'):
+        assert 'window.location.reload()' not in (view / page).read_text(encoding='utf-8'), page
+
+
 if __name__ == '__main__':
     for fn in (
         test_version_consistency,
@@ -670,6 +931,11 @@ if __name__ == '__main__':
         test_v308_input_and_rule_verification,
         test_v309_status_hotpath_children_and_secret_rollback,
         test_v310_log_lock_helper_lifecycle_and_shared_curl,
+        test_frontend_shared_module,
+        test_frontend_overview_incremental,
+        test_frontend_lines_form_validation,
+        test_frontend_settings_form,
+        test_frontend_rpc_contract,
     ):
         fn()
         print('PASS', fn.__name__)

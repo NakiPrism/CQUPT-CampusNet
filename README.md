@@ -2,7 +2,7 @@
 
 > 专为 **OpenWrt / ImmortalWrt 25.12** 打造的纯原生校园网多线并发认证、终端额度可视化、自服务管理、加权负载均衡与 CAKE 队列控制套件（适配重庆邮电大学 CQUPT Dr.COM 校园网与京东云百里 AX6000 等设备）。
 
-![Version](https://img.shields.io/badge/version-v3.0.10-blue)
+![Version](https://img.shields.io/badge/version-v3.0.11-blue)
 ![Target](https://img.shields.io/badge/OpenWrt%20%2F%20ImmortalWrt-25.12%20(kernel%206.12)-brightgreen)
 ![Arch](https://img.shields.io/badge/arch-noarch-lightgrey)
 ![Stack](https://img.shields.io/badge/stack-ucode%20%2B%20uloop%20%2B%20rtnl%20%2B%20LuCI%20JS-orange)
@@ -89,7 +89,7 @@ flowchart LR
 campusnet-ax6000/
 ├── build.py                         # 打包脚本（支持原生 apk mkpkg v3 与纯 Python APK v2）
 ├── tests/
-│   ├── test_project.py              # 离线验证与契约测试套件（19 项全量校验）
+│   ├── test_project.py              # 离线验证与契约测试套件（24 项全量校验）
 │   └── test_runtime_behavior.uc     # 路由器端 ucode 行为校验（clamp/凭据/curl 配置）
 ├── tools/
 │   ├── check-ucode.sh               # 路由器端 ucode -c 全量语法校验脚本
@@ -117,9 +117,10 @@ campusnet-ax6000/
         ├── share/luci/menu.d/luci-app-campusnet.json
         ├── share/rpcd/acl.d/luci-app-campusnet.json
         └── www/luci-static/resources/view/campusnet/
-            ├── overview.js          # 运行概览、额度总览、自服务弹窗、临时门户选路
-            ├── lines.js             # 线路与认证管理、一键导入 MWAN3
-            └── settings.js          # 全局参数、一键诊断、脱敏报告导出与日志
+            ├── common.js            # 共享模块：RPC 声明、格式化、徽章、通知/错误处理、按钮态、表单控件
+            ├── overview.js          # 运行概览（骨架一次构建 + 单元格增量刷新）、额度总览、自服务弹窗、临时门户选路
+            ├── lines.js             # 线路与认证管理（受控表单 + 字段级校验、保存后局部刷新）、一键导入 MWAN3
+            └── settings.js          # 全局参数（字段级校验）、结构化一键诊断、脱敏报告导出、日志过滤/刷新
 ```
 
 ---
@@ -183,7 +184,7 @@ done
 ```sh
 sh tools/pack-v3-on-router.sh
 # 上传到路由器后安装：
-apk add --allow-untrusted /tmp/luci-app-campusnet-ax6000-3.0.10-r1-v3.apk
+apk add --allow-untrusted /tmp/luci-app-campusnet-ax6000-3.0.11-r1-v3.apk
 /etc/init.d/rpcd restart
 /etc/init.d/campusnet enable && /etc/init.d/campusnet restart
 ```

@@ -1,25 +1,57 @@
 'use strict';
 'require view';
-'require rpc';
 'require ui';
+'require view.campusnet.common as cn';
 
-var callStatus = rpc.declare({ object: 'luci.campusnet', method: 'status' });
-var callSaveGlobal = rpc.declare({
-	object: 'luci.campusnet', method: 'save_global',
-	params: ['portal', 'portal_port', 'logout_port', 'self_service_url', 'auto_kick_conflict',
-		'auth_protocol', 'program_index', 'page_index',
-		'base_iface', 'base_device', 'macvlan_mode', 'traffic_enabled', 'balance_mode', 'cake_enabled',
-		'cake_diffserv', 'cake_rtt', 'ipv6_multiwan', 'default_down_mbit', 'default_up_mbit', 'check_interval', 'max_parallel',
-		'auto_dhcp_recover', 'jitter_max', 'fail_threshold', 'max_backoff', 'require_https', 'enabled']
-});
-var callDiagnose = rpc.declare({ object: 'luci.campusnet', method: 'diagnose' });
-var callDiagBundle = rpc.declare({ object: 'luci.campusnet', method: 'diag_bundle' });
-var callLogs = rpc.declare({ object: 'luci.campusnet', method: 'logs' });
+var api = cn.api;
 
-function field(label, el, desc) {
-	return E('div', { class: 'cbi-value' }, [
-		E('label', { class: 'cbi-value-title' }, label),
-		E('div', { class: 'cbi-value-field' }, [el, desc ? E('div', { class: 'cbi-value-description' }, desc) : ''])
+var LOG_LEVELS = [['all', '全部'], ['warn', '仅警告与错误']];
+var MAX_LOG_LINES = 500;
+
+// ---------- validation (mirrors rpcd save_global) ----------
+function portalError(v) {
+	return cn.isIPv4(v) ? '' : '认证门户 IP 无效';
+}
+
+function urlError(v) {
+	return /^https?:\/\//.test(v) ? '' : '自服务系统地址需以 http:// 或 https:// 开头';
+}
+
+function ifaceError(v) {
+	return /^[A-Za-z0-9_]{1,32}$/.test(v) ? '' : '主 WAN 逻辑接口名无效（仅字母、数字、下划线，1–32 位）';
+}
+
+function devError(v) {
+	return (v === '' || /^[A-Za-z0-9_.-]{1,32}$/.test(v)) ? '' : '主物理 WAN 设备名无效（仅字母、数字、点、下划线、连字符，1–32 位）';
+}
+
+function hasError(errors) {
+	for (var k in errors) {
+		if (errors[k]) return true;
+	}
+	return false;
+}
+
+// ---------- structured diagnostics ----------
+function diagTable(items) {
+	if (!items.length) return E('p', '诊断未返回结果。');
+	var okCount = items.filter(function (it) { return it.ok; }).length;
+	return E('div', {}, [
+		E('p', { class: 'cn-muted' }, '通过 ' + okCount + ' / ' + items.length + ' 项'),
+		E('div', { class: 'cn-table-wrap' }, E('table', { class: 'table' }, [
+			E('tr', { class: 'tr table-titles' }, [
+				E('th', { class: 'th' }, '检查项'),
+				E('th', { class: 'th' }, '状态'),
+				E('th', { class: 'th' }, '详情')
+			]),
+			...items.map(function (it) {
+				return E('tr', { class: 'tr' }, [
+					E('td', { class: 'td' }, E('strong', {}, it.name)),
+					E('td', { class: 'td' }, E('span', { class: 'cn-badge ' + (it.ok ? 'cn-st-ok' : 'cn-st-warn') }, it.ok ? '通过' : '异常')),
+					E('td', { class: 'td' }, it.detail || '—')
+				]);
+			})
+		]))
 	]);
 }
 
@@ -28,9 +60,10 @@ return view.extend({
 	handleSave: null,
 	handleReset: null,
 
-	load: function () { return Promise.all([callStatus(), callLogs()]); },
+	load: function () { return Promise.all([api.status(), api.logs()]); },
 
 	render: function (res) {
+		cn.init();
 		var g = (res[0] && res[0].globals) || {};
 		var logs = (res[1] && res[1].logs) || [];
 
@@ -83,47 +116,108 @@ return view.extend({
 		var failTh = E('input', { type: 'number', class: 'cbi-input-text', min: 1, max: 10, value: g.fail_threshold || 2 });
 		var backoff = E('input', { type: 'number', class: 'cbi-input-text', min: 15, max: 3600, value: g.max_backoff || 300 });
 
+		// ---------- inline validation ----------
+		var errs = {
+			portal: E('div', { class: 'cn-err-text' }, ''),
+			ports: E('div', { class: 'cn-err-text' }, ''),
+			selfUrl: E('div', { class: 'cn-err-text' }, ''),
+			baseIface: E('div', { class: 'cn-err-text' }, ''),
+			baseDev: E('div', { class: 'cn-err-text' }, ''),
+			bandwidth: E('div', { class: 'cn-err-text' }, ''),
+			interval: E('div', { class: 'cn-err-text' }, ''),
+			maxPar: E('div', { class: 'cn-err-text' }, ''),
+			jitter: E('div', { class: 'cn-err-text' }, ''),
+			failTh: E('div', { class: 'cn-err-text' }, ''),
+			backoff: E('div', { class: 'cn-err-text' }, '')
+		};
+
+		var validate = function () {
+			return {
+				portal: portalError(portal.value.trim()),
+				ports: cn.intError('端口', pport.value, 1, 65535) || cn.intError('端口', lport.value, 1, 65535),
+				selfUrl: urlError(selfUrl.value.trim()),
+				baseIface: ifaceError(baseIface.value.trim()),
+				baseDev: devError(baseDev.value.trim()),
+				bandwidth: cn.intError('默认带宽', downM.value, 1, 10000) || cn.intError('默认带宽', upM.value, 1, 10000),
+				interval: cn.intError('巡检周期', interval.value, 10, 3600),
+				maxPar: cn.intError('并发探测线程数', maxPar.value, 1, 8),
+				jitter: cn.intError('错峰抖动上限', jitter.value, 0, 120),
+				failTh: cn.intError('掉线确认阈值', failTh.value, 1, 10),
+				backoff: cn.intError('最大退避时间', backoff.value, 15, 3600)
+			};
+		};
+		var showErrors = function (errors) {
+			for (var k in errs) errs[k].textContent = errors[k] || '';
+		};
+		var liveValidate = function () { showErrors(validate()); };
+
+		[portal, pport, lport, selfUrl, baseIface, baseDev, downM, upM, interval, maxPar, jitter, failTh, backoff]
+			.forEach(function (el) { el.addEventListener('input', liveValidate); });
+
+		// ---------- diagnostics ----------
 		var diagBox = E('div', { style: 'margin-top:10px' });
+
+		// ---------- logs ----------
+		var logState = { all: logs, level: 'all' };
+		var logPre = E('pre', { class: 'cn-pre' });
+		var logCount = E('span', { class: 'cn-muted' }, '');
+		var renderLogs = function () {
+			var rows = logState.level === 'warn'
+				? logState.all.filter(function (l) { return /\[(WARN|ERROR)\]/.test(l); })
+				: logState.all;
+			if (rows.length > MAX_LOG_LINES) rows = rows.slice(rows.length - MAX_LOG_LINES);
+			logPre.textContent = rows.length ? rows.join('\n') : '暂无日志';
+			cn.setText(logCount, '显示 ' + rows.length + ' / ' + logState.all.length + ' 行');
+		};
+		var levelSel = cn.makeSelect(LOG_LEVELS, 'all');
+		levelSel.addEventListener('change', function () {
+			logState.level = levelSel.value;
+			renderLogs();
+		});
+		renderLogs();
 
 		return E('div', { class: 'cbi-map' }, [
 			E('h2', {}, 'CampusNet 高级设置与诊断'),
 			E('div', { class: 'cbi-section' }, [
 				E('h3', {}, '认证与接口'),
-				field('启用自动守护', enabled),
-				field('明文 HTTP 访问告警', reqHttps),
-				field('认证门户 IP', portal),
-				field('登录 / 注销端口', E('div', { style: 'display:flex;gap:8px' }, [pport, lport])),
-				field('自服务系统地址', selfUrl, '用于查询学校实测终端类型（PC/移动终端）与踢出冲突旧设备'),
-				field('名额被占时自动踢旧设备', autoKick, '开启后遇到名额冲突自动通过自服务注销同类型旧会话并重登（内置 3 分钟冷却防循环）'),
-				field('默认认证协议', proto),
-				field('program_index / page_index', E('div', { style: 'display:flex;gap:8px' }, [progIdx, pageIdx]), '已预填重邮 Dr.COM v4.5.2 模板 ID，门户更新时可修改'),
-				field('主 WAN 逻辑接口', baseIface),
-				field('主物理 WAN 设备', baseDev, '百里 AX6000 2.5G 口留空自动识别即可'),
-				field('MACVLAN 模式', mvMode),
+				cn.field('启用自动守护', enabled),
+				cn.field('明文 HTTP 访问告警', reqHttps),
+				cn.field('认证门户 IP', portal, '认证门户的 IPv4 地址，例如 192.168.200.2', errs.portal),
+				cn.field('登录 / 注销端口', E('div', { class: 'cn-inline' }, [pport, lport]), '1–65535', errs.ports),
+				cn.field('自服务系统地址', selfUrl, '用于查询学校实测终端类型（PC/移动终端）与踢出冲突旧设备', errs.selfUrl),
+				cn.field('名额被占时自动踢旧设备', autoKick, '开启后遇到名额冲突自动通过自服务注销同类型旧会话并重登（内置 3 分钟冷却防循环）'),
+				cn.field('默认认证协议', proto),
+				cn.field('program_index / page_index', E('div', { class: 'cn-inline' }, [progIdx, pageIdx]), '已预填重邮 Dr.COM v4.5.2 模板 ID，门户更新时可修改'),
+				cn.field('主 WAN 逻辑接口', baseIface, '仅字母、数字、下划线，例如 wan', errs.baseIface),
+				cn.field('主物理 WAN 设备', baseDev, '百里 AX6000 2.5G 口留空自动识别即可', errs.baseDev),
+				cn.field('MACVLAN 模式', mvMode),
 			]),
 			E('div', { class: 'cbi-section' }, [
 				E('h3', {}, '负载均衡与 CAKE 队列调优'),
-				field('启用流控模块', tEnabled),
-				field('均衡模式', bMode),
-				field('启用 CAKE 上下行队列', cakeEn, '下行自动启用 ingress+ethernet，上行自动启用 ack-filter+ethernet'),
-				field('CAKE 优先级调度模式', cakeDs),
-				field('CAKE 目标 RTT 窗口', cakeRtt, '校园网到国内骨干约 10–30ms，设为 30ms 可更快压制满载排队延迟'),
-				field('新增线路自动启用 IPv6 多线聚合', ipv6Mw, '创建虚拟线时自动配置配套 DHCPv6（唯一 DUID-LL）并加入 mwan3 balanced6'),
-				field('默认每线上下行带宽 (Mbps)', E('div', { style: 'display:flex;gap:8px' }, [downM, upM]), '单条线路可在「线路与认证」里单独覆盖'),
+				cn.field('启用流控模块', tEnabled),
+				cn.field('均衡模式', bMode),
+				cn.field('启用 CAKE 上下行队列', cakeEn, '下行自动启用 ingress+ethernet，上行自动启用 ack-filter+ethernet'),
+				cn.field('CAKE 优先级调度模式', cakeDs),
+				cn.field('CAKE 目标 RTT 窗口', cakeRtt, '校园网到国内骨干约 10–30ms，设为 30ms 可更快压制满载排队延迟'),
+				cn.field('新增线路自动启用 IPv6 多线聚合', ipv6Mw, '创建虚拟线时自动配置配套 DHCPv6（唯一 DUID-LL）并加入 mwan3 balanced6'),
+				cn.field('默认每线上下行带宽 (Mbps)', E('div', { class: 'cn-inline' }, [downM, upM]), '1–10000；单条线路可在「线路与认证」里单独覆盖', errs.bandwidth),
 			]),
 			E('div', { class: 'cbi-section' }, [
 				E('h3', {}, '并行探测、自愈与重连策略'),
-				field('巡检周期 (秒)', interval),
-				field('并发探测线程数 (1-8)', maxPar, '百里 AX6000 四核推荐 4，15 条线约 2 秒完成一轮巡检'),
-				field('无 IPv4 自动 DHCP 续期', autoDhcp, '链路正常但连续 2 轮无 IPv4 时自动 renew'),
-				field('多线随机错峰抖动上限 (秒)', jitter),
-				field('掉线确认阈值 (次)', failTh),
-				field('最大指数退避 (秒)', backoff),
+				cn.field('巡检周期 (秒)', interval, '10–3600', errs.interval),
+				cn.field('并发探测线程数 (1-8)', maxPar, '百里 AX6000 四核推荐 4，15 条线约 2 秒完成一轮巡检', errs.maxPar),
+				cn.field('无 IPv4 自动 DHCP 续期', autoDhcp, '链路正常但连续 2 轮无 IPv4 时自动 renew'),
+				cn.field('多线随机错峰抖动上限 (秒)', jitter, '0–120，0 表示关闭错峰', errs.jitter),
+				cn.field('掉线确认阈值 (次)', failTh, '1–10', errs.failTh),
+				cn.field('最大指数退避 (秒)', backoff, '15–3600', errs.backoff),
 				E('div', { style: 'margin:12px 0' }, [
 					E('button', {
 						class: 'btn cbi-button-save',
-						click: function () {
-							callSaveGlobal(
+						click: function (ev) {
+							var errors = validate();
+							showErrors(errors);
+							if (hasError(errors)) return;
+							cn.run(ev.currentTarget, api.saveGlobal(
 								portal.value.trim(), parseInt(pport.value, 10) || 803, parseInt(lport.value, 10) || 801,
 								selfUrl.value.trim(), !!autoKick.checked,
 								proto.value, progIdx.value.trim(), pageIdx.value.trim(),
@@ -134,46 +228,37 @@ return view.extend({
 								!!autoDhcp.checked, isNaN(parseInt(jitter.value, 10)) ? 12 : parseInt(jitter.value, 10),
 								parseInt(failTh.value, 10) || 2, parseInt(backoff.value, 10) || 300,
 								!!reqHttps.checked, !!enabled.checked
-							).then(function (r) {
-								if (r && r.ok) {
-									ui.addNotification(null, E('p', '设置已保存并同步'));
-								} else {
-									ui.addNotification(null, E('p', '保存失败: ' + (r && r.error ? r.error : '未知错误')), 'error');
-								}
-							});
+							), { ok: '设置已保存并同步', fail: '保存失败' });
 						}
 					}, '保存并应用')
 				])
 			]),
 			E('div', { class: 'cbi-section' }, [
 				E('h3', {}, '环境诊断与脱敏导出'),
-				E('div', { style: 'display:flex;gap:8px;flex-wrap:wrap' }, [
+				E('div', { class: 'cn-inline' }, [
 					E('button', {
 						class: 'btn cbi-button-action',
-						click: function () {
-							callDiagnose().then(function (r) {
-								diagBox.innerHTML = '';
-								(r.items || []).forEach(function (it) {
-									diagBox.appendChild(E('div', {
-										style: 'padding:6px 10px;margin:4px 0;border-left:4px solid ' + (it.ok ? '#16a34a' : '#d97706')
-									}, [E('strong', {}, (it.ok ? '✓ ' : '⚠ ') + it.name + '：'), it.detail]));
-								});
+						click: function (ev) {
+							cn.run(ev.currentTarget, api.diagnose(), { fail: '诊断失败' }).then(function (r) {
+								if (!cn.isOk(r)) return;
+								cn.fill(diagBox, diagTable(r.items || []));
 							});
 						}
 					}, '一键诊断'),
 					E('button', {
 						class: 'btn cbi-button',
-						click: function () {
-							callDiagBundle().then(function (r) {
+						click: function (ev) {
+							cn.run(ev.currentTarget, api.diagBundle(), { fail: '导出失败' }).then(function (r) {
+								if (!cn.isOk(r)) return;
 								var txt = JSON.stringify(r.bundle || {}, null, 2);
 								ui.showModal('脱敏诊断报告（不含任何账号/密码/真实IP）', [
-									E('pre', { style: 'max-height:360px;overflow:auto;padding:10px;background:#111;color:#ddd;font-size:12px' }, txt),
+									E('pre', { class: 'cn-pre', style: 'max-height:360px' }, txt),
 									E('div', { class: 'right' }, [
 										E('button', {
 											class: 'btn cbi-button-action',
 											click: function () {
 												if (navigator.clipboard) navigator.clipboard.writeText(txt);
-												ui.addNotification(null, E('p', '已复制脱敏诊断报告到剪贴板'));
+												cn.notify('已复制脱敏诊断报告到剪贴板');
 											}
 										}, '复制 JSON'),
 										' ',
@@ -188,8 +273,21 @@ return view.extend({
 			]),
 			E('div', { class: 'cbi-section' }, [
 				E('h3', {}, '最近日志'),
-				E('pre', { style: 'max-height:260px;overflow:auto;padding:10px;background:#111;color:#ddd;border-radius:6px;font-size:12px' },
-					logs.length ? logs.join('\n') : '暂无日志')
+				E('div', { class: 'cn-inline', style: 'margin-bottom:8px' }, [
+					levelSel,
+					E('button', {
+						class: 'btn cbi-button',
+						click: function (ev) {
+							cn.run(ev.currentTarget, api.logs(), { fail: '读取日志失败' }).then(function (r) {
+								if (!cn.isOk(r)) return;
+								logState.all = r.logs || [];
+								renderLogs();
+							});
+						}
+					}, '刷新日志'),
+					logCount
+				]),
+				logPre
 			])
 		]);
 	}
