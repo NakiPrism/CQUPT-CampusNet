@@ -347,6 +347,10 @@ function read_body_string(sock, req, max_bytes) {
 	return substr(body, 0, len);
 }
 
+function read_json_body(sock, req) {
+	return parse_json_safe(read_body_string(sock, req, MAX_JSON_BODY) || '');
+}
+
 function unique_dest_path(dir_abs, filename, overwrite) {
 	let raw_name = to_str(filename);
 	// NUL cannot be stripped reliably (replace() is not binary-safe), so reject it.
@@ -371,6 +375,50 @@ function unique_dest_path(dir_abs, filename, overwrite) {
 	return { name: stem + '_' + to_str(time()) + ext, abs: dir_abs + '/' + stem + '_' + to_str(time()) + ext };
 }
 
+// Parse a single byte range while preserving the original semantics: malformed
+// syntax is ignored (full 200), while a syntactically valid but unsatisfiable
+// or reversed range is reported as invalid (416).
+function parse_byte_range(size, range_hdr) {
+	let start = 0;
+	let end = size > 0 ? size - 1 : 0;
+	let partial = false;
+	if (size > 0 && range_hdr) {
+		let rm = match(range_hdr, /^bytes=([0-9]*)-([0-9]*)$/);
+		if (rm) {
+			if (rm[1] != '') start = int(rm[1]);
+			if (rm[2] != '') end = int(rm[2]);
+			if (rm[1] == '' && rm[2] != '') {
+				start = size - int(rm[2]);
+				if (start < 0) start = 0;
+				end = size - 1;
+			}
+			if (end >= size) end = size - 1;
+			if (start <= end && start < size) {
+				partial = true;
+			} else {
+				return { invalid: true, start, end, partial: false };
+			}
+		}
+	}
+	return { invalid: false, start, end, partial };
+}
+
+function stream_file_body(sock, abs_path, start, content_len) {
+	let f = fs.open(abs_path, 'r');
+	if (!f) return;
+	if (start > 0) f.seek(start);
+	let remaining = content_len;
+	while (remaining > 0) {
+		if (time() > conn_deadline) break;
+		let to_read = remaining > CHUNK_SIZE ? CHUNK_SIZE : remaining;
+		let buf = f.read(to_read);
+		if (buf == null || length(buf) == 0) break;
+		if (!safe_send(sock, buf)) break;
+		remaining -= length(buf);
+	}
+	f.close();
+}
+
 function handle_file_stream(sock, req, abs_path, download, safe_download) {
 	let st = fs.stat(abs_path);
 	if (!st || st.type != 'file') {
@@ -386,31 +434,15 @@ function handle_file_stream(sock, req, abs_path, download, safe_download) {
 	let safe = !!safe_download && !!download;
 	let send_mime = safe ? 'application/octet-stream' : mime;
 
-	let start = 0;
-	let end = size > 0 ? size - 1 : 0;
-	let status_code = 200;
-	let status_text = 'OK';
-	let range_hdr = req.headers['range'] || '';
-	if (size > 0 && range_hdr) {
-		let rm = match(range_hdr, /^bytes=([0-9]*)-([0-9]*)$/);
-		if (rm) {
-			if (rm[1] != '') start = int(rm[1]);
-			if (rm[2] != '') end = int(rm[2]);
-			if (rm[1] == '' && rm[2] != '') {
-				start = size - int(rm[2]);
-				if (start < 0) start = 0;
-				end = size - 1;
-			}
-			if (end >= size) end = size - 1;
-			if (start <= end && start < size) {
-				status_code = 206;
-				status_text = 'Partial Content';
-			} else {
-				send_response(sock, 416, 'Range Not Satisfiable', 'text/plain', '', sprintf('Content-Range: bytes */%d\r\n', size));
-				return;
-			}
-		}
+	let range = parse_byte_range(size, req.headers['range'] || '');
+	if (range.invalid) {
+		send_response(sock, 416, 'Range Not Satisfiable', 'text/plain', '', sprintf('Content-Range: bytes */%d\r\n', size));
+		return;
 	}
+	let start = range.start;
+	let end = range.end;
+	let status_code = range.partial ? 206 : 200;
+	let status_text = range.partial ? 'Partial Content' : 'OK';
 
 	let content_len = size == 0 ? 0 : (end - start + 1);
 	let extra = 'Accept-Ranges: bytes\r\n';
@@ -433,19 +465,7 @@ function handle_file_stream(sock, req, abs_path, download, safe_download) {
 	if (!safe_send(sock, hdr)) return;
 	if (req.method == 'HEAD' || content_len == 0) return;
 
-	let f = fs.open(abs_path, 'r');
-	if (!f) return;
-	if (start > 0) f.seek(start);
-	let remaining = content_len;
-	while (remaining > 0) {
-		if (time() > conn_deadline) break;
-		let to_read = remaining > CHUNK_SIZE ? CHUNK_SIZE : remaining;
-		let buf = f.read(to_read);
-		if (buf == null || length(buf) == 0) break;
-		if (!safe_send(sock, buf)) break;
-		remaining -= length(buf);
-	}
-	f.close();
+	stream_file_body(sock, abs_path, start, content_len);
 }
 
 function handle_upload(sock, req) {
@@ -597,7 +617,7 @@ function handle_download(sock, req, p) {
 }
 
 function handle_mkdir(sock, req) {
-	let body = parse_json_safe(read_body_string(sock, req, MAX_JSON_BODY) || '');
+	let body = read_json_body(sock, req);
 	if (!body || !body.name) {
 		send_json(sock, 400, { ok: false, error: '缺少目录名' });
 		return;
@@ -622,7 +642,7 @@ function handle_mkdir(sock, req) {
 }
 
 function handle_rename(sock, req) {
-	let body = parse_json_safe(read_body_string(sock, req, MAX_JSON_BODY) || '');
+	let body = read_json_body(sock, req);
 	if (!body || !body.path || !body.new_name) {
 		send_json(sock, 400, { ok: false, error: '参数缺失' });
 		return;
@@ -649,7 +669,7 @@ function handle_rename(sock, req) {
 }
 
 function handle_delete(sock, req) {
-	let body = parse_json_safe(read_body_string(sock, req, MAX_JSON_BODY) || '');
+	let body = read_json_body(sock, req);
 	if (!body || !body.path) {
 		send_json(sock, 400, { ok: false, error: '缺少路径' });
 		return;
@@ -671,7 +691,7 @@ function handle_clip_get(sock) {
 }
 
 function handle_clip_post(sock, req) {
-	let body = parse_json_safe(read_body_string(sock, req, MAX_JSON_BODY) || '');
+	let body = read_json_body(sock, req);
 	if (!body) {
 		send_json(sock, 400, { ok: false, error: '无效请求' });
 		return;
