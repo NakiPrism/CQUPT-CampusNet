@@ -19,7 +19,7 @@
 **实机表现（百里 AX6000 · ImmortalWrt 25.12）**：
 - 4 线裸跑测速约 **195 Mbps**（97.5% 聚合效率），开启每线 50M CAKE 约 **170 Mbps**；
 - **实测双栈 8 线（8 IPv4 + 8 IPv6）全在线并发**：配合 `dl12345/mwan3`（`mwan3-nft 3.6+`），实现 IPv4（TCP + UDP/QUIC）与 IPv6 双栈原生 `nftables` 负载均衡；
-- **原生事件驱动 + 零 fork Netlink 引擎（v3.0）**：后端采用 25.12 原生内置 `ucode` + `uloop` + `rtnl` + `rpcd` + 原生 LuCI JS，打包体积仅 **~43 KB**，`noarch` 全架构通用。
+- **原生事件驱动 + 零 fork Netlink 引擎（v3.0）**：后端采用 25.12 原生内置 `ucode` + `uloop` + `rtnl` + `rpcd` + 原生 LuCI JS，打包体积仅 **~80 KB**（含 LanDrop），`noarch` 全架构通用。
 
 ---
 
@@ -204,7 +204,7 @@ apk add --allow-untrusted /tmp/luci-app-campusnet-ax6000-3.0.18-r1-v3.apk
 ## 调优与排坑指南
 
 - **关闭 Flow Offloading**：若在「网络 → 防火墙」开启了软件或硬件流量分载（Flow Offloading），流量可能绕过 `nftables` TCP 加权分流或 `CAKE` 队列。概览页与「一键诊断」会自动检测并给出提示。
-- **高带宽多线（8–15 线，400–750 Mbps）建议**：当总带宽超过 300 Mbps 时，建议在「高级设置」中关闭 CAKE 队列，仅保留 `weighted_rr` 加权 TCP 均衡以释放更多 CPU 余量并跑满聚合带宽；4 线以下对延迟敏感（游戏/语音）可保持开启 CAKE `diffserv4`。
+- **高带宽多线（8–15 线，400–750 Mbps）建议**：当总带宽超过 300 Mbps 时，建议在「高级设置」中关闭 CAKE 队列，仅保留 `mwan3_native` 原生均衡（或旧版 `weighted_rr`）以释放更多 CPU 余量并跑满聚合带宽；4 线以下对延迟敏感（游戏/语音）可保持开启 CAKE `diffserv4`。
 - **门户与自服务防串线**：插件会自动在 `mwan3` 中置顶 `campus_portal`（`192.168.200.0/24`）和 `campus_self`（`202.202.32.0/24`）直连规则（`use_policy='default'`），避免访问认证页或自服务被均衡到其他接口。
 - **常用命令行诊断**：
   ```sh

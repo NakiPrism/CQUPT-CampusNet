@@ -101,7 +101,7 @@ function showSelfService(btn, accountFull, iface) {
 			]);
 		});
 		ui.showModal('自服务实时在线列表 · ' + accountFull, [
-			srows.length ? E('div', { class: 'cn-table-wrap' }, E('table', { class: 'table' }, [
+			srows.length ? E('div', { class: 'cn-table-wrap' }, E('table', { class: 'table cn-table' }, [
 				E('tr', { class: 'tr table-titles' }, [
 					E('th', { class: 'th', scope: 'col' }, 'IP 地址'),
 					E('th', { class: 'th', scope: 'col' }, 'MAC'),
@@ -110,7 +110,7 @@ function showSelfService(btn, accountFull, iface) {
 				]),
 				...srows
 			])) : E('p', '该账号当前在自服务系统中无在线设备。'),
-			E('div', { class: 'right', style: 'margin-top:10px' }, E('button', { class: 'btn', click: ui.hideModal }, '关闭'))
+			E('div', { class: 'right cn-diag-box' }, E('button', { class: 'btn', click: ui.hideModal }, '关闭'))
 		]);
 	}, function () {
 		failed('无法查询自服务');

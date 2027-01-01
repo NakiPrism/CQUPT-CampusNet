@@ -1,7 +1,7 @@
-// Multi-protocol CQUPT Dr.COM client v2.1.0 (no node, no jsdom, no python).
+// Multi-protocol CQUPT Dr.COM client (no node, no jsdom, no python).
 // Supports:
-//   1. portal_xor     : Dr.COM v4.5.2 :803/eportal/portal/login with encrypt=1 (XOR 0x29 + Base64) [default]
-//   2. acsetting_post : Dr.COM ACSetting POST :801/eportal/?c=ACSetting&a=Login
+//   1. acsetting_post : Dr.COM ACSetting POST :801/eportal/?c=ACSetting&a=Login [default]
+//   2. portal_xor     : Dr.COM v4.5.2 :803/eportal/portal/login with encrypt=1 (XOR 0x29 + Base64)
 //   3. portal_plain   : Dr.COM Portal JSONP GET :801/eportal/?c=Portal&a=login
 // Safety:
 //   - Credentials travel strictly via curl stdin config (`-K -`), never in process argv
@@ -199,7 +199,7 @@ function login(globals, line, rt, secret) {
 		return { code: 'wrong_path', retryable: true, msg: sprintf('防串线拦截: 门户看到 %s ≠ 本口 %s', pre.ip, rt.ip) };
 	}
 
-	let proto = line.protocol || globals.auth_protocol || 'portal_xor';
+	let proto = line.protocol || globals.auth_protocol || 'acsetting_post';
 	let ua = ua_string(line.terminal);
 	let ref = 'http://' + globals.portal + '/';
 	let r;

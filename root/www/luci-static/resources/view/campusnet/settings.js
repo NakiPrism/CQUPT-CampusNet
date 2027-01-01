@@ -75,10 +75,10 @@ return view.extend({
 		var selfUrl = E('input', { type: 'text', class: 'cbi-input-text', value: g.self_service_url || 'https://202.202.32.120:8443/Self' });
 		var autoKick = E('input', { type: 'checkbox', checked: g.auto_kick_conflict ? '' : null });
 		var proto = E('select', { class: 'cbi-input-select' }, [
-			['portal_xor', 'Dr.COM v4.5.2 加密 (:803, 推荐)'],
-			['acsetting_post', 'ACSetting POST (:801)'],
+			['acsetting_post', 'ACSetting POST (:801，推荐)'],
+			['portal_xor', 'Dr.COM v4.5.2 加密 (:803)'],
 			['portal_plain', 'Portal GET (:801)'],
-		].map(function (o) { return E('option', { value: o[0], selected: o[0] === g.auth_protocol ? '' : null }, o[1]); }));
+		].map(function (o) { return E('option', { value: o[0], selected: o[0] === (g.auth_protocol || 'acsetting_post') ? '' : null }, o[1]); }));
 		var progIdx = E('input', { type: 'text', class: 'cbi-input-text', value: g.program_index || '', placeholder: '自动 XOR 编码' });
 		var pageIdx = E('input', { type: 'text', class: 'cbi-input-text', value: g.page_index || '', placeholder: '自动 XOR 编码' });
 		var baseIface = E('input', { type: 'text', class: 'cbi-input-text', value: g.base_iface || 'wan' });
@@ -216,11 +216,11 @@ return view.extend({
 				cn.field('启用自动守护', enabled),
 				cn.field('明文 HTTP 访问告警', reqHttps),
 				cn.field('认证门户 IP', portal, '认证门户的 IPv4 地址，例如 192.168.200.2', errs.portal),
-				cn.field('登录 / 注销端口', E('div', { class: 'cn-inline' }, [pport, lport]), '1–65535', errs.ports),
+				cn.field('登录 / 注销端口', E('div', { class: 'cn-inline' }, [pport, lport]), '1–65535；803 供 v4.5.2 加密登录，801 供 ACSetting/Portal 登录与注销', errs.ports),
 				cn.field('自服务系统地址', selfUrl, '用于查询学校实测终端类型（PC/移动终端）与踢出冲突旧设备', errs.selfUrl),
 				cn.field('名额被占时自动踢旧设备', autoKick, '开启后遇到名额冲突自动通过自服务注销同类型旧会话并重登（内置 3 分钟冷却防循环）'),
 				cn.field('默认认证协议', proto),
-				cn.field('program_index / page_index', E('div', { class: 'cn-inline' }, [progIdx, pageIdx]), '已预填重邮 Dr.COM v4.5.2 模板 ID，门户更新时可修改'),
+				cn.field('program_index / page_index', E('div', { class: 'cn-inline' }, [progIdx, pageIdx]), '仅 Dr.COM v4.5.2 (:803) 协议使用；已预填重邮模板 ID，门户更新时可修改'),
 				cn.field('主 WAN 逻辑接口', baseIface, '仅字母、数字、下划线，例如 wan', errs.baseIface),
 				cn.field('主物理 WAN 设备', baseDev, '百里 AX6000 2.5G 口留空自动识别即可', errs.baseDev),
 				cn.field('MACVLAN 模式', mvMode),

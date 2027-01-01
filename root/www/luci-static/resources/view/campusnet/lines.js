@@ -16,8 +16,8 @@ var ISPS = [
 var TERMS = [['desktop', '💻 电脑 (desktop)'], ['mobile', '📱 手机 (mobile)']];
 var PROTOS = [
 	['', '跟随全局'],
-	['portal_xor', 'v4.5.2 加密 (:803)'],
 	['acsetting_post', 'ACSetting POST (:801)'],
+	['portal_xor', 'v4.5.2 加密 (:803)'],
 	['portal_plain', 'Portal GET (:801)'],
 ];
 

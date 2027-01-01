@@ -600,7 +600,7 @@ check('new line bad mac blocked', calls.length === 0 && errOf(nm2, 6).textConten
 	const ga = calls[0].args;
 	check('save_global arg count', ga.length === 27, String(ga.length));
 	check('save_global args', ga[0] === '192.168.200.2' && ga[1] === 803 && ga[2] === 801 && ga[3] === 'https://202.202.32.120:8443/Self'
-		&& ga[5] === 'portal_xor' && ga[8] === 'wan' && ga[9] === '' && ga[10] === 'vepa' && ga[12] === 'mwan3_native'
+		&& ga[5] === 'acsetting_post' && ga[8] === 'wan' && ga[9] === '' && ga[10] === 'vepa' && ga[12] === 'mwan3_native'
 		&& ga[14] === 'diffserv4' && ga[15] === '30ms' && ga[17] === 46 && ga[18] === 46 && ga[19] === 60 && ga[20] === 4
 		&& ga[22] === 0 && ga[23] === 2 && ga[24] === 300 && ga[25] === true, JSON.stringify(ga));
 	await tick();

@@ -1,4 +1,4 @@
-// campusnet-ax6000 v3.0.0 common helpers (OpenWrt / ImmortalWrt 25.12 ucode + rtnl)
+// campusnet-ax6000 common helpers (OpenWrt / ImmortalWrt 25.12 ucode + rtnl)
 import * as fs from 'fs';
 import { cursor } from 'uci';
 import * as ubus from 'ubus';
@@ -366,7 +366,7 @@ function load_config() {
 		logout_port: clamp_int(g.logout_port, 801, 1, 65535),
 		self_service_url: g.self_service_url || 'https://202.202.32.120:8443/Self',
 		auto_kick_conflict: g.auto_kick_conflict == '1',
-		auth_protocol: g.auth_protocol || 'portal_xor',
+		auth_protocol: g.auth_protocol || 'acsetting_post',
 		program_index: g.program_index || '',
 		page_index: g.page_index || '',
 		base_iface: g.base_iface || 'wan',
