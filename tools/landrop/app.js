@@ -30,11 +30,37 @@ function esc(s) {
   return String(s).replace(/[&<>"']/g, (c) => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 }
 
+async function requestJson(url, opts, fallback) {
+  let r;
+  try {
+    r = await fetch(url, opts);
+  } catch (e) {
+    throw new Error('请求失败');
+  }
+  let d = null;
+  try {
+    d = await r.json();
+  } catch (e) {
+    d = null;
+  }
+  if (!r.ok) {
+    throw new Error((d && d.error) || fallback || ('请求失败 (HTTP ' + r.status + ')'));
+  }
+  if (!d || !d.ok) {
+    throw new Error((d && d.error) || fallback || '操作失败');
+  }
+  return d;
+}
+
 function switchTab(t) {
   document.getElementById('tabFiles').classList.toggle('active', t === 'files');
   document.getElementById('tabClip').classList.toggle('active', t === 'clip');
+  document.getElementById('tabFiles').setAttribute('aria-selected', t === 'files' ? 'true' : 'false');
+  document.getElementById('tabClip').setAttribute('aria-selected', t === 'clip' ? 'true' : 'false');
   document.getElementById('panelFiles').classList.toggle('hide', t !== 'files');
   document.getElementById('panelClip').classList.toggle('hide', t !== 'clip');
+  document.getElementById('panelFiles').setAttribute('aria-hidden', t === 'files' ? 'false' : 'true');
+  document.getElementById('panelClip').setAttribute('aria-hidden', t === 'clip' ? 'false' : 'true');
   if (t === 'clip') loadClips();
 }
 
@@ -46,16 +72,14 @@ function updateDisk(disk) {
 
 async function loadList(path) {
   try {
-    const r = await fetch('/api/list?path=' + encodeURIComponent(path || ''));
-    const d = await r.json();
-    if (!d.ok) { toast(d.error || '加载失败'); return; }
+    const d = await requestJson('/api/list?path=' + encodeURIComponent(path || ''), undefined, '加载失败');
     currentPath = d.path || '';
     currentItems = d.items || [];
     updateDisk(d.disk);
     renderCrumbs();
     renderList();
   } catch (e) {
-    toast('请求失败');
+    toast((e && e.message) || '加载失败');
   }
 }
 
@@ -118,8 +142,10 @@ async function openPreview(path, name, mime) {
   document.getElementById('previewTitle').textContent = name;
   document.getElementById('previewDownload').href = dl;
   const body = document.getElementById('previewBody');
+  const modal = document.getElementById('previewModal');
   body.innerHTML = '加载中...';
-  document.getElementById('previewModal').classList.add('open');
+  modal.classList.add('open');
+  modal.setAttribute('aria-hidden', 'false');
 
   if (mime.startsWith('image/')) {
     body.innerHTML = `<img src="${url}" alt="${esc(name)}">`;
@@ -130,56 +156,70 @@ async function openPreview(path, name, mime) {
   } else if (mime === 'application/pdf') {
     body.innerHTML = `<iframe src="${url}" style="width:100%;height:70vh;border:none;"></iframe>`;
   } else {
-    const r = await fetch(url);
-    const txt = await r.text();
-    body.innerHTML = `<pre>${esc(txt.slice(0, 200000))}</pre>`;
+    try {
+      const r = await fetch(url);
+      if (!r.ok) throw new Error('预览失败');
+      const txt = await r.text();
+      body.innerHTML = `<pre>${esc(txt.slice(0, 200000))}</pre>`;
+    } catch (e) {
+      body.innerHTML = '<div class="empty">预览加载失败</div>';
+      toast('预览失败');
+    }
   }
 }
 
 function closePreview() {
   document.getElementById('previewBody').innerHTML = '';
-  document.getElementById('previewModal').classList.remove('open');
+  const modal = document.getElementById('previewModal');
+  modal.classList.remove('open');
+  modal.setAttribute('aria-hidden', 'true');
 }
 
 async function createFolder() {
   const name = prompt('输入新文件夹名称：');
   if (!name || !name.trim()) return;
-  const r = await fetch('/api/mkdir', {
-    method: 'POST',
-    headers: POST_HEADERS,
-    body: JSON.stringify({ path: currentPath, name: name.trim() })
-  });
-  const d = await r.json();
-  if (!d.ok) { toast(d.error || '创建失败'); return; }
-  toast('已创建');
-  loadList(currentPath);
+  try {
+    await requestJson('/api/mkdir', {
+      method: 'POST',
+      headers: POST_HEADERS,
+      body: JSON.stringify({ path: currentPath, name: name.trim() })
+    }, '创建失败');
+    toast('已创建');
+    loadList(currentPath);
+  } catch (e) {
+    toast((e && e.message) || '创建失败');
+  }
 }
 
 async function renameItem(path, oldName) {
   const next = prompt('重命名为：', oldName);
   if (!next || !next.trim() || next.trim() === oldName) return;
-  const r = await fetch('/api/rename', {
-    method: 'POST',
-    headers: POST_HEADERS,
-    body: JSON.stringify({ path, new_name: next.trim() })
-  });
-  const d = await r.json();
-  if (!d.ok) { toast(d.error || '重命名失败'); return; }
-  toast('已重命名');
-  loadList(currentPath);
+  try {
+    await requestJson('/api/rename', {
+      method: 'POST',
+      headers: POST_HEADERS,
+      body: JSON.stringify({ path, new_name: next.trim() })
+    }, '重命名失败');
+    toast('已重命名');
+    loadList(currentPath);
+  } catch (e) {
+    toast((e && e.message) || '重命名失败');
+  }
 }
 
 async function deleteItem(path, name) {
   if (!confirm(`确定删除 "${name}" 吗？`)) return;
-  const r = await fetch('/api/delete', {
-    method: 'POST',
-    headers: POST_HEADERS,
-    body: JSON.stringify({ path })
-  });
-  const d = await r.json();
-  if (!d.ok) { toast(d.error || '删除失败'); return; }
-  toast('已删除');
-  loadList(currentPath);
+  try {
+    await requestJson('/api/delete', {
+      method: 'POST',
+      headers: POST_HEADERS,
+      body: JSON.stringify({ path })
+    }, '删除失败');
+    toast('已删除');
+    loadList(currentPath);
+  } catch (e) {
+    toast((e && e.message) || '删除失败');
+  }
 }
 
 function uploadFiles(files) {
@@ -237,22 +277,27 @@ dz.addEventListener('drop', (e) => {
   dz.classList.remove('drag');
   if (e.dataTransfer && e.dataTransfer.files.length) uploadFiles(e.dataTransfer.files);
 });
+dz.addEventListener('keydown', (e) => {
+  if (e.key === 'Enter' || e.key === ' ' || e.key === 'Spacebar') {
+    e.preventDefault();
+    document.getElementById('fileInput').click();
+  }
+});
 document.getElementById('fileInput').addEventListener('change', (e) => {
   if (e.target.files.length) uploadFiles(e.target.files);
   e.target.value = '';
 });
 
 async function loadClips() {
-  const r = await fetch('/api/clip');
-  const d = await r.json();
-  if (!d.ok) return;
-  const box = document.getElementById('clipList');
-  const items = d.items || [];
-  if (!items.length) {
-    box.innerHTML = '<div class="card empty">暂无快传记录</div>';
-    return;
-  }
-  box.innerHTML = items.map((c, idx) => `
+  try {
+    const d = await requestJson('/api/clip', undefined, '加载失败');
+    const box = document.getElementById('clipList');
+    const items = d.items || [];
+    if (!items.length) {
+      box.innerHTML = '<div class="card empty">暂无快传记录</div>';
+      return;
+    }
+    box.innerHTML = items.map((c, idx) => `
     <div class="clip-item">
       <div class="clip-meta">
         <span>${fmtTime(c.ts)}</span>
@@ -264,23 +309,27 @@ async function loadClips() {
       <pre class="clip-text" id="clipText${idx}">${esc(c.text)}</pre>
     </div>
   `).join('');
-  window._clips = items;
+    window._clips = items;
+  } catch (e) {
+    toast((e && e.message) || '加载失败');
+  }
 }
 
 async function sendClip() {
   const input = document.getElementById('clipInput');
   const text = input.value;
   if (!text.trim()) { toast('请输入内容'); return; }
-  const r = await fetch('/api/clip', {
-    method: 'POST',
-    headers: POST_HEADERS,
-    body: JSON.stringify({ text })
-  });
-  const d = await r.json();
-  if (d.ok) {
+  try {
+    await requestJson('/api/clip', {
+      method: 'POST',
+      headers: POST_HEADERS,
+      body: JSON.stringify({ text })
+    }, '发送失败');
     input.value = '';
     toast('已发送');
     loadClips();
+  } catch (e) {
+    toast((e && e.message) || '发送失败');
   }
 }
 
@@ -300,22 +349,30 @@ function copyClip(idx) {
 }
 
 async function deleteClip(id) {
-  await fetch('/api/clip', {
-    method: 'POST',
-    headers: POST_HEADERS,
-    body: JSON.stringify({ action: 'delete', id })
-  });
-  loadClips();
+  try {
+    await requestJson('/api/clip', {
+      method: 'POST',
+      headers: POST_HEADERS,
+      body: JSON.stringify({ action: 'delete', id })
+    }, '删除失败');
+    loadClips();
+  } catch (e) {
+    toast((e && e.message) || '删除失败');
+  }
 }
 
 async function clearClips() {
   if (!confirm('确定清空全部快传记录吗？')) return;
-  await fetch('/api/clip', {
-    method: 'POST',
-    headers: POST_HEADERS,
-    body: JSON.stringify({ action: 'clear' })
-  });
-  loadClips();
+  try {
+    await requestJson('/api/clip', {
+      method: 'POST',
+      headers: POST_HEADERS,
+      body: JSON.stringify({ action: 'clear' })
+    }, '清空失败');
+    loadClips();
+  } catch (e) {
+    toast((e && e.message) || '清空失败');
+  }
 }
 
 document.getElementById('crumbs').addEventListener('click', (e) => {
@@ -344,6 +401,12 @@ document.getElementById('clipList').addEventListener('click', (e) => {
   const act = el.getAttribute('data-action') || '';
   if (act === 'copy-clip') copyClip(Number(el.getAttribute('data-idx')));
   else if (act === 'delete-clip') deleteClip(el.getAttribute('data-id') || '');
+});
+
+document.addEventListener('keydown', (e) => {
+  if (e.key !== 'Escape') return;
+  const modal = document.getElementById('previewModal');
+  if (modal.classList.contains('open')) closePreview();
 });
 
 // Static page controls are bound here so the page needs no inline event

@@ -175,15 +175,15 @@ tr:last-child td { border-bottom: none; }
       <h1>LanDrop</h1>
       <span class="disk" id="diskInfo">加载中...</span>
     </div>
-    <div class="tabs">
-      <button type="button" class="tab active" id="tabFiles">文件管理</button>
-      <button type="button" class="tab" id="tabClip">文本快传</button>
+    <div class="tabs" role="tablist" aria-label="视图切换">
+      <button type="button" class="tab active" id="tabFiles" role="tab" aria-selected="true" aria-controls="panelFiles">文件管理</button>
+      <button type="button" class="tab" id="tabClip" role="tab" aria-selected="false" aria-controls="panelClip">文本快传</button>
     </div>
   </header>
 
   <main>
-    <section id="panelFiles" aria-label="文件管理">
-      <div class="dropzone" id="dropzone">
+    <section id="panelFiles" role="tabpanel" aria-label="文件管理" aria-labelledby="tabFiles" aria-hidden="false">
+      <div class="dropzone" id="dropzone" role="button" tabindex="0">
         <div>拖拽文件到这里上传，或点击选择多个文件（直写磁盘，支持大文件）</div>
         <input type="file" id="fileInput" multiple class="hide">
         <div class="progress-list" id="progressList"></div>
@@ -219,7 +219,7 @@ tr:last-child td { border-bottom: none; }
       </div>
     </section>
 
-    <section id="panelClip" class="hide" aria-label="文本快传">
+    <section id="panelClip" class="hide" role="tabpanel" aria-label="文本快传" aria-labelledby="tabClip" aria-hidden="true">
       <div class="card clip-box">
         <textarea id="clipInput" placeholder="粘贴文本、链接、代码或临时笔记，手机电脑打开同一页面即可一键复制..."></textarea>
         <div class="clip-actions">
@@ -235,7 +235,7 @@ tr:last-child td { border-bottom: none; }
   </main>
 </div>
 
-<div class="modal" id="previewModal" role="dialog" aria-modal="true" aria-labelledby="previewTitle">
+<div class="modal" id="previewModal" role="dialog" aria-modal="true" aria-labelledby="previewTitle" aria-hidden="true">
   <div class="modal-inner">
     <div class="modal-head">
       <strong id="previewTitle" class="preview-title">预览</strong>
