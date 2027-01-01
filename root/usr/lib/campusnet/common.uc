@@ -11,6 +11,9 @@ const STATE_FILE = '/var/run/campusnet/state.json';
 const LOG_FILE = '/var/run/campusnet/campusnet.log';
 const PID_FILE = '/var/run/campusnet/daemon.pid';
 const EVENTS_FILE = '/var/run/campusnet/events.queue';
+const PORTAL_RULE_FILE = RUN_DIR + '/portal_select.json';
+const PORTAL_LOCK_NAME = 'portal_select';
+const PORTAL_HELPER_PID_FILE = RUN_DIR + '/portal_cleanup.pid';
 const PRIVATE_DIR = '/etc/campusnet';
 const SECRET_DIR = '/etc/campusnet/secrets';
 const XOR_KEY = 0x29;
@@ -143,6 +146,12 @@ function delete_portal_rule() {
 	let chk = exec_cmd('ip -4 rule show pref 951');
 	if (chk.rc != 0) return false;
 	return !match(to_str(chk.raw_out), /(^|\n)[ \t]*951:/);
+}
+
+function portal_selection_expired(s, now) {
+	if (!s || !s.expires) return false;
+	if (now == null) now = time();
+	return now >= s.expires;
 }
 
 function clamp_int(v, def, lo, hi) {
@@ -672,10 +681,11 @@ function read_logs(max_lines) {
 
 export {
 	VERSION, MWAN3TRACK_DIR, RUN_DIR, STATE_FILE, LOG_FILE, PID_FILE, EVENTS_FILE,
+	PORTAL_RULE_FILE, PORTAL_LOCK_NAME, PORTAL_HELPER_PID_FILE,
 	PRIVATE_DIR, SECRET_DIR, XOR_KEY, LOCK_STALE_SEC,
 	to_str, rand_int, self_pid, shell_quote, curl_escape, build_curl_config, ensure_dir, exec_cmd,
 	atomic_write, delete_portal_rule, clamp_int, try_lock, touch_lock, release_lock, b64_encode, b64_decode,
-	cleanup_stale_inputs,
+	cleanup_stale_inputs, portal_selection_expired,
 	xor_hex_encode, xor_hex_decode, urlencode, is_valid_ipv4,
 	is_safe_iface, is_safe_dev, is_valid_mac, normalize_mac_colon,
 	normalize_mac_raw, full_account, parse_json_safe, find_slot_conflict,

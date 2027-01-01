@@ -1,7 +1,10 @@
 #!/usr/bin/ucode
 // Runtime behavior checks for the installed package.
 // Run on the router: ucode /path/to/tests/test_runtime_behavior.uc
-import { clamp_int, build_curl_config, curl_escape } from '/usr/lib/campusnet/common.uc';
+import {
+	clamp_int, build_curl_config, curl_escape, RUN_DIR,
+	PORTAL_RULE_FILE, PORTAL_LOCK_NAME, PORTAL_HELPER_PID_FILE, portal_selection_expired
+} from '/usr/lib/campusnet/common.uc';
 import { is_valid_secret } from '/usr/lib/campusnet/vault.uc';
 import { valid_int, validate_global_args, validate_line_metrics } from '/usr/lib/campusnet/validate.uc';
 
@@ -22,6 +25,16 @@ check('clamp_default_null', clamp_int(null, 60, 10, 3600) == 60);
 check('clamp_default_empty', clamp_int('', 60, 10, 3600) == 60);
 check('clamp_nan_default', clamp_int('abc', 60, 10, 3600) == 60);
 check('clamp_jitter_zero', clamp_int('0', 12, 0, 120) == 0);
+
+check('portal_rule_file_path', PORTAL_RULE_FILE == RUN_DIR + '/portal_select.json');
+check('portal_lock_name', PORTAL_LOCK_NAME == 'portal_select');
+check('portal_helper_pid_file', PORTAL_HELPER_PID_FILE == RUN_DIR + '/portal_cleanup.pid');
+check('portal_expired_null', !portal_selection_expired(null));
+check('portal_expired_missing', !portal_selection_expired({}));
+check('portal_expired_zero', !portal_selection_expired({ expires: 0 }));
+check('portal_expired_future', !portal_selection_expired({ expires: 200 }, 100));
+check('portal_expired_boundary', portal_selection_expired({ expires: 100 }, 100));
+check('portal_expired_past', portal_selection_expired({ expires: 99 }, 100));
 
 check('valid_int_low_ok', valid_int('10', 10, 3600));
 check('valid_int_high_ok', valid_int('3600', 10, 3600));

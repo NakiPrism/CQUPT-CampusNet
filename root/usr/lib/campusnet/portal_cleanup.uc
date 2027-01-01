@@ -7,12 +7,9 @@
 // while an old helper can never delete a newer selection.
 import * as fs from 'fs';
 import {
-	RUN_DIR, parse_json_safe, to_str, self_pid, delete_portal_rule, try_lock, release_lock, log_msg
+	PORTAL_RULE_FILE, PORTAL_LOCK_NAME, PORTAL_HELPER_PID_FILE, portal_selection_expired,
+	parse_json_safe, to_str, self_pid, delete_portal_rule, try_lock, release_lock, log_msg
 } from '/usr/lib/campusnet/common.uc';
-
-const PORTAL_RULE_FILE = RUN_DIR + '/portal_select.json';
-const PORTAL_LOCK_NAME = 'portal_select';
-const PORTAL_HELPER_PID_FILE = RUN_DIR + '/portal_cleanup.pid';
 
 let token = ARGV[0] || '';
 if (!token) exit(0);
@@ -62,7 +59,7 @@ if (!lk) {
 let removed = false;
 try {
 	s = read_selection();
-	if (s && s.token == token && s.expires && time() >= s.expires) {
+	if (s && s.token == token && portal_selection_expired(s)) {
 		if (delete_portal_rule()) {
 			fs.unlink(PORTAL_RULE_FILE);
 			removed = true;

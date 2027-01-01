@@ -9,15 +9,14 @@ import {
 	VERSION, RUN_DIR, STATE_FILE, PID_FILE, EVENTS_FILE, to_str, self_pid,
 	ensure_dir, atomic_write, load_config, parse_json_safe, resolve_iface_runtime,
 	read_net_bytes, discover_base_device, list_macvlan_children, shell_quote, log_msg,
-	delete_portal_rule, try_lock, release_lock, cleanup_stale_inputs
+	delete_portal_rule, try_lock, release_lock, cleanup_stale_inputs,
+	PORTAL_RULE_FILE, PORTAL_LOCK_NAME, portal_selection_expired
 } from './common.uc';
 import { sync_traffic, reset_all, check_flow_offloading, invalidate_detect_cache } from './traffic.uc';
 import { list_mwan3_status } from './network.uc';
 
 const WORKER_BIN = '/usr/lib/campusnet/worker.uc';
 const WORKER_DIR = RUN_DIR + '/workers';
-const PORTAL_RULE_FILE = RUN_DIR + '/portal_select.json';
-const PORTAL_LOCK_NAME = 'portal_select';
 
 let running = true;
 let dirty_events = false;
@@ -305,7 +304,7 @@ function cleanup_expired_portal_rule() {
 	let raw = fs.readfile(PORTAL_RULE_FILE);
 	if (!raw) return;
 	let s = parse_json_safe(raw);
-	if (!s || !s.expires || time() < s.expires) return;
+	if (!portal_selection_expired(s)) return;
 	// Serialize with rpcd select_portal()/clear_portal() and re-read the file
 	// under the shared lock, so a freshly written selection is never removed.
 	let lk = try_lock(PORTAL_LOCK_NAME);
@@ -313,7 +312,7 @@ function cleanup_expired_portal_rule() {
 	try {
 		raw = fs.readfile(PORTAL_RULE_FILE);
 		s = raw ? parse_json_safe(raw) : null;
-		if (s && s.expires && time() >= s.expires) {
+		if (portal_selection_expired(s)) {
 			if (delete_portal_rule()) {
 				fs.unlink(PORTAL_RULE_FILE);
 			} else {

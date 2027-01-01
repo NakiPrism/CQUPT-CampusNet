@@ -9,7 +9,8 @@ import {
 	resolve_iface_runtime, discover_base_device, full_account, find_slot_conflict,
 	rtnl_ipv4_rules, rtnl_addr_map, read_mwan3track_info,
 	is_safe_iface, is_safe_dev, is_valid_ipv4, is_valid_mac, try_lock, release_lock,
-	atomic_write, exec_cmd, shell_quote, read_logs, log_msg, rand_int, delete_portal_rule
+	atomic_write, exec_cmd, shell_quote, read_logs, log_msg, rand_int, delete_portal_rule,
+	PORTAL_RULE_FILE, PORTAL_LOCK_NAME, PORTAL_HELPER_PID_FILE, portal_selection_expired
 } from '/usr/lib/campusnet/common.uc';
 import { validate_global_args, validate_line_metrics } from '/usr/lib/campusnet/validate.uc';
 import { set_secret, get_secret, has_secret, delete_secret, copy_secret, is_valid_secret } from '/usr/lib/campusnet/vault.uc';
@@ -23,10 +24,7 @@ import {
 	detect_mwan3_table, sync_traffic, check_flow_offloading, get_cake_stats, invalidate_detect_cache
 } from '/usr/lib/campusnet/traffic.uc';
 
-const PORTAL_RULE_FILE = RUN_DIR + '/portal_select.json';
-const PORTAL_LOCK_NAME = 'portal_select';
 const PORTAL_CLEANUP_BIN = '/usr/lib/campusnet/portal_cleanup.uc';
-const PORTAL_HELPER_PID_FILE = RUN_DIR + '/portal_cleanup.pid';
 
 // Shared with daemon.uc cleanup_expired_portal_rule(). Wait briefly because
 // the daemon only holds this lock for one `ip rule del` call.
@@ -94,7 +92,7 @@ function reply(obj) {
 
 function read_portal_select() {
 	let s = parse_json_safe(fs.readfile(PORTAL_RULE_FILE) || '');
-	if (!s || (s.expires && time() > s.expires)) return null;
+	if (!s || portal_selection_expired(s)) return null;
 	return s;
 }
 

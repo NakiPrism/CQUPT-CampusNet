@@ -426,7 +426,15 @@ def test_v307_runtime_and_security_hardening():
     assert 'let stats = read_net_bytes(dev);' in dm
     assert 'function cleanup_expired_portal_rule()' in dm
     assert 'cleanup_expired_portal_rule();' in dm
-    assert "const PORTAL_LOCK_NAME = 'portal_select';" in dm
+    assert "const PORTAL_RULE_FILE = RUN_DIR + '/portal_select.json';" in cm
+    assert "const PORTAL_LOCK_NAME = 'portal_select';" in cm
+    assert "const PORTAL_HELPER_PID_FILE = RUN_DIR + '/portal_cleanup.pid';" in cm
+    assert 'portal_selection_expired' in cm.split('export {')[1]
+    assert 'PORTAL_RULE_FILE' in dm.split("from './common.uc'")[0]
+    assert 'PORTAL_LOCK_NAME' in dm.split("from './common.uc'")[0]
+    assert 'portal_selection_expired' in dm.split("from './common.uc'")[0]
+    assert 'if (!portal_selection_expired(s)) return;' in dm
+    assert 'if (portal_selection_expired(s)) {' in dm
     assert 'let lk = try_lock(PORTAL_LOCK_NAME);' in dm
     assert 'raw = fs.readfile(PORTAL_RULE_FILE);' in dm
     assert 'release_lock(lk);' in dm
@@ -446,7 +454,11 @@ def test_v307_runtime_and_security_hardening():
     assert "exec_cmd('(/usr/bin/ucode ' + shell_quote(PORTAL_CLEANUP_BIN)" in rpcd
     assert 'atomic_write(PORTAL_RULE_FILE,' in rpcd
     assert 'let lk = try_lock(args.iface);' in rpcd
-    assert "const PORTAL_LOCK_NAME = 'portal_select';" in rpcd
+    assert 'PORTAL_RULE_FILE' in rpcd.split("from '/usr/lib/campusnet/common.uc'")[0]
+    assert 'PORTAL_LOCK_NAME' in rpcd.split("from '/usr/lib/campusnet/common.uc'")[0]
+    assert 'PORTAL_HELPER_PID_FILE' in rpcd.split("from '/usr/lib/campusnet/common.uc'")[0]
+    assert 'portal_selection_expired' in rpcd
+    assert 'if (!s || portal_selection_expired(s)) return null;' in rpcd
     assert 'function acquire_portal_lock()' in rpcd
     assert rpcd.count('let lk = acquire_portal_lock();') >= 2
     assert 'release_lock(lk);' in rpcd
@@ -457,7 +469,8 @@ def test_v307_runtime_and_security_hardening():
     pc = (ROOT / 'root/usr/lib/campusnet/portal_cleanup.uc').read_text(encoding='utf-8')
     assert 'function wait_until_expiry()' in pc
     assert 'lk = try_lock(PORTAL_LOCK_NAME);' in pc
-    assert "s.token == token && s.expires && time() >= s.expires" in pc
+    assert 'portal_selection_expired' in pc.split("from '/usr/lib/campusnet/common.uc'")[0]
+    assert "s.token == token && portal_selection_expired(s)" in pc
     assert 'if (delete_portal_rule()) {' in pc
     assert 'release_lock(lk);' in pc
 
@@ -600,7 +613,8 @@ def test_v310_log_lock_helper_lifecycle_and_shared_curl():
     rpcd = (ROOT / 'root/usr/libexec/rpcd/luci.campusnet').read_text(encoding='utf-8')
     assert 'let t = sync_traffic(cfg);' not in rpcd
     assert '// The daemon reloads config and owns traffic/CAKE sync after HUP; doing it' in rpcd
-    assert 'const PORTAL_HELPER_PID_FILE = RUN_DIR' in rpcd
+    assert "const PORTAL_HELPER_PID_FILE = RUN_DIR + '/portal_cleanup.pid';" in cm
+    assert 'PORTAL_HELPER_PID_FILE' in rpcd.split("from '/usr/lib/campusnet/common.uc'")[0]
     assert 'function stop_previous_portal_helper()' in rpcd
     assert "if (index(cmd, 'portal_cleanup.uc') >= 0) exec_cmd('kill ' + pid + ' 2>/dev/null');" in rpcd
     assert rpcd.count('stop_previous_portal_helper();') >= 2
@@ -663,7 +677,7 @@ def test_v310_log_lock_helper_lifecycle_and_shared_curl():
     assert 'window.setTimeout(function () { window.location.reload(); }, 2500);' in lj or 'self.refresh();' in lj
 
     pc = (ROOT / 'root/usr/lib/campusnet/portal_cleanup.uc').read_text(encoding='utf-8')
-    assert 'const PORTAL_HELPER_PID_FILE = RUN_DIR' in pc
+    assert 'PORTAL_HELPER_PID_FILE' in pc.split("from '/usr/lib/campusnet/common.uc'")[0]
     assert 'function remove_pidfile()' in pc
     assert 'self_pid' in pc
     assert 'for (let i = 0; i < 240; i++) {' in pc
