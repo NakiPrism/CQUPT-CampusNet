@@ -659,6 +659,17 @@ def test_v310_log_lock_helper_lifecycle_and_shared_curl():
     assert 'if (!known[k]) continue;' in dm
     assert 'line_states = next_states;' in dm
     assert 'rate_samples = next_samples;' in dm
+    assert 'function apply_traffic_sync(cur_cfg, ok_msg, err_prefix, mwan)' in dm
+    assert 'function prune_state_for_config(cur_cfg)' in dm
+    assert "apply_traffic_sync(cur_cfg, null, '流控同步异常: ', mwan);" in dm
+    assert 'if (mwan != null) last_mwan_sig = mwan_online_sig(mwan);' in dm
+    assert "sprintf('检测到 mwan3 在线线路变化 (%s)，已即时同步流控', sig || 'none')" in dm
+    assert "'即时流控同步异常: '" in dm
+
+    wk = (ROOT / 'root/usr/lib/campusnet/worker.uc').read_text(encoding='utf-8')
+    assert 'function save_worker_state(out_file, st) {' in wk
+    assert wk.count('save_worker_state(out_file, st);') >= 10
+    assert wk.count('atomic_write(out_file,') == 1
 
     nm = (ROOT / 'root/usr/lib/campusnet/network.uc').read_text(encoding='utf-8')
     assert 'function reload_runtime()' in nm

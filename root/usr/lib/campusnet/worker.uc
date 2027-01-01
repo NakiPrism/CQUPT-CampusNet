@@ -24,6 +24,11 @@ if (!line) exit(0);
 let lk = try_lock(iface);
 if (!lk) exit(0);
 
+// Every worker branch persists the same atomic JSON state.
+function save_worker_state(out_file, st) {
+	atomic_write(out_file, sprintf('%J\n', st), 0o600);
+}
+
 function run_worker() {
 	let now = time();
 	touch_lock(lk);
@@ -56,7 +61,7 @@ function run_worker() {
 			st.status = 'not_ready';
 			st.msg = '接口未就绪或网线未连接';
 		}
-		atomic_write(out_file, sprintf('%J\n', st), 0o600);
+		save_worker_state(out_file, st);
 		return;
 	}
 	st.dhcp_misses = 0;
@@ -109,7 +114,7 @@ function run_worker() {
 		st.msg = st.mismatch
 			? sprintf('在线账号(%s)与配置不符，已保持只读', chk.uid)
 			: (net.ok ? '已认证且外网正常' : '门户在线，但外网探测未返回 204');
-		atomic_write(out_file, sprintf('%J\n', st), 0o600);
+		save_worker_state(out_file, st);
 		return;
 	}
 
@@ -121,18 +126,18 @@ function run_worker() {
 	if (chk.state != 'offline') {
 		st.status = 'unreachable';
 		st.msg = '无法连接认证服务器';
-		atomic_write(out_file, sprintf('%J\n', st), 0o600);
+		save_worker_state(out_file, st);
 		return;
 	}
 
 	if (!line.enabled || !line.auto_reauth) {
 		st.status = 'paused';
 		st.msg = line.enabled ? '已暂停自动重连' : '线路认证未启用';
-		atomic_write(out_file, sprintf('%J\n', st), 0o600);
+		save_worker_state(out_file, st);
 		return;
 	}
 	if (st.halted || now < (st.next_retry || 0)) {
-		atomic_write(out_file, sprintf('%J\n', st), 0o600);
+		save_worker_state(out_file, st);
 		return;
 	}
 
@@ -140,7 +145,7 @@ function run_worker() {
 	if (st.misses < globals.fail_threshold) {
 		st.status = 'confirming';
 		st.msg = sprintf('确认掉线 (%d/%d)', st.misses, globals.fail_threshold);
-		atomic_write(out_file, sprintf('%J\n', st), 0o600);
+		save_worker_state(out_file, st);
 		return;
 	}
 
@@ -149,7 +154,7 @@ function run_worker() {
 		st.status = 'no_credentials';
 		st.msg = '未配置账号或密码';
 		st.halted = true;
-		atomic_write(out_file, sprintf('%J\n', st), 0o600);
+		save_worker_state(out_file, st);
 		return;
 	}
 
@@ -159,14 +164,14 @@ function run_worker() {
 			st.scheduled_at = now + delay;
 			st.status = 'scheduled';
 			st.msg = sprintf('错峰排队中 (%ds 后认证)', delay);
-			atomic_write(out_file, sprintf('%J\n', st), 0o600);
+			save_worker_state(out_file, st);
 			return;
 		}
 	}
 	if ((st.scheduled_at || 0) > now) {
 		st.status = 'scheduled';
 		st.msg = sprintf('错峰排队中 (%ds 后认证)', st.scheduled_at - now);
-		atomic_write(out_file, sprintf('%J\n', st), 0o600);
+		save_worker_state(out_file, st);
 		return;
 	}
 	st.scheduled_at = 0;
@@ -211,7 +216,7 @@ function run_worker() {
 		st.msg = sprintf('%s，%d 秒后重试', res.msg, wait);
 		log_msg('warn', sprintf('[%s] %s', line.iface, st.msg));
 	}
-	atomic_write(out_file, sprintf('%J\n', st), 0o600);
+	save_worker_state(out_file, st);
 }
 
 try {

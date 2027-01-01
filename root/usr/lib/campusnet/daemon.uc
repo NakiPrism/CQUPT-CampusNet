@@ -194,6 +194,17 @@ function run_batch_parallel(cur_cfg, batch) {
 	}
 }
 
+function apply_traffic_sync(cur_cfg, ok_msg, err_prefix, mwan) {
+	try {
+		traffic_state = sync_traffic(cur_cfg);
+		if (mwan != null) last_mwan_sig = mwan_online_sig(mwan);
+		if (ok_msg != null) log_msg('info', ok_msg);
+	} catch (e) {
+		traffic_state = { phase: 'error', error: to_str(e), offload: check_flow_offloading() };
+		log_msg('error', err_prefix + to_str(e));
+	}
+}
+
 function run_cycle(cur_cfg, target_ifaces) {
 	cleanup_stale_inputs();
 	let mwan = list_mwan3_status();
@@ -219,13 +230,7 @@ function run_cycle(cur_cfg, target_ifaces) {
 		save_snapshot();
 	}
 
-	try {
-		traffic_state = sync_traffic(cur_cfg);
-		last_mwan_sig = mwan_online_sig(mwan);
-	} catch (e) {
-		traffic_state = { phase: 'error', error: to_str(e), offload: check_flow_offloading() };
-		log_msg('error', '流控同步异常: ' + to_str(e));
-	}
+	apply_traffic_sync(cur_cfg, null, '流控同步异常: ', mwan);
 	save_snapshot();
 }
 
@@ -288,13 +293,9 @@ function sample_rates_only(cur_cfg) {
 	if (sig != last_mwan_sig) {
 		last_mwan_sig = sig;
 		invalidate_detect_cache();
-		try {
-			traffic_state = sync_traffic(cur_cfg);
-			log_msg('info', sprintf('检测到 mwan3 在线线路变化 (%s)，已即时同步流控', sig || 'none'));
-		} catch (e) {
-			traffic_state = { phase: 'error', error: to_str(e), offload: check_flow_offloading() };
-			log_msg('error', '即时流控同步异常: ' + to_str(e));
-		}
+		apply_traffic_sync(cur_cfg,
+			sprintf('检测到 mwan3 在线线路变化 (%s)，已即时同步流控', sig || 'none'),
+			'即时流控同步异常: ');
 		changed = true;
 	}
 	if (changed) save_snapshot();
@@ -325,6 +326,25 @@ function cleanup_expired_portal_rule() {
 	release_lock(lk);
 }
 
+function prune_state_for_config(cur_cfg) {
+	// Drop per-line state for lines that no longer exist, so state.json and
+	// rate samples do not keep ghosts of deleted virtual lines.
+	let known = {};
+	for (let l in cur_cfg.lines) known[l.iface] = true;
+	let next_states = {};
+	let next_samples = {};
+	for (let k in keys(line_states)) {
+		if (!known[k]) continue;
+		line_states[k].halted = false;
+		line_states[k].next_retry = 0;
+		line_states[k].scheduled_at = 0;
+		next_states[k] = line_states[k];
+		if (rate_samples[k]) next_samples[k] = rate_samples[k];
+	}
+	line_states = next_states;
+	rate_samples = next_samples;
+}
+
 function tick() {
 	if (!running) return;
 	cleanup_expired_portal_rule();
@@ -335,22 +355,7 @@ function tick() {
 		invalidate_detect_cache();
 		base_dev_cache = '';
 		base_dev_at = 0;
-		// Drop per-line state for lines that no longer exist, so state.json and
-		// rate samples do not keep ghosts of deleted virtual lines.
-		let known = {};
-		for (let l in cfg.lines) known[l.iface] = true;
-		let next_states = {};
-		let next_samples = {};
-		for (let k in keys(line_states)) {
-			if (!known[k]) continue;
-			line_states[k].halted = false;
-			line_states[k].next_retry = 0;
-			line_states[k].scheduled_at = 0;
-			next_states[k] = line_states[k];
-			if (rate_samples[k]) next_samples[k] = rate_samples[k];
-		}
-		line_states = next_states;
-		rate_samples = next_samples;
+		prune_state_for_config(cfg);
 		log_msg('info', '已重载配置');
 	}
 
