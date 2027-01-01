@@ -5,6 +5,7 @@
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <title>LanDrop - 局域网文件与快传</title>
 <style>
+/* ===== 主题变量 ===== */
 :root {
   --bg: #f5f6f8;
   --card: #ffffff;
@@ -31,6 +32,8 @@
     --row-hover: #1c2330;
   }
 }
+
+/* ===== 基础排版与页面框架 ===== */
 * { box-sizing: border-box; }
 body {
   margin: 0;
@@ -53,6 +56,8 @@ header {
   padding: 7px 14px; border-radius: 8px; cursor: pointer; font-size: 14px; font-weight: 500;
 }
 .tab.active { background: var(--accent); border-color: var(--accent); color: #fff; }
+
+/* ===== 卡片、工具栏、表单与按钮 ===== */
 .card {
   background: var(--card); border: 1px solid var(--border);
   border-radius: 12px; padding: 14px; margin-bottom: 14px;
@@ -69,6 +74,7 @@ input[type="text"], textarea {
   padding: 7px 10px; border-radius: 8px; font-size: 14px; outline: none;
 }
 input[type="text"]:focus, textarea:focus { border-color: var(--accent); }
+.search-input { width: 160px; }
 .btn {
   border: 1px solid var(--border); background: var(--card); color: var(--text);
   padding: 7px 12px; border-radius: 8px; cursor: pointer; font-size: 13px; font-weight: 500;
@@ -78,6 +84,8 @@ input[type="text"]:focus, textarea:focus { border-color: var(--accent); }
 .btn-primary { background: var(--accent); border-color: var(--accent); color: #fff; }
 .btn-primary:hover { background: var(--accent-hover); }
 .btn-danger { color: var(--danger); }
+
+/* ===== 拖拽上传区与进度 ===== */
 .dropzone {
   border: 2px dashed var(--border); border-radius: 12px; padding: 22px;
   text-align: center; color: var(--muted); transition: 0.15s; margin-bottom: 14px;
@@ -88,9 +96,16 @@ input[type="text"]:focus, textarea:focus { border-color: var(--accent); }
 .prog-item { font-size: 13px; }
 .prog-bar { height: 6px; background: var(--border); border-radius: 99px; overflow: hidden; margin-top: 4px; }
 .prog-bar > div { height: 100%; background: var(--accent); width: 0%; transition: width 0.1s; }
+
+/* ===== 文件表格 ===== */
+.table-wrap { overflow-x: auto; -webkit-overflow-scrolling: touch; }
+.table-card { padding: 0 10px; }
 table { width: 100%; border-collapse: collapse; font-size: 14px; }
 th, td { padding: 10px 8px; border-bottom: 1px solid var(--border); text-align: left; }
 th { font-size: 12px; color: var(--muted); font-weight: 600; text-transform: uppercase; }
+.col-size-w { width: 100px; }
+.col-time-w { width: 160px; }
+.col-ops-w { width: 190px; }
 tr:hover td { background: var(--row-hover); }
 tr:last-child td { border-bottom: none; }
 .name-cell { display: flex; align-items: center; gap: 8px; word-break: break-all; }
@@ -102,7 +117,14 @@ tr:last-child td { border-bottom: none; }
 }
 .tag-dir { background: #fef3c7; color: #92400e; }
 .row-ops { display: flex; gap: 6px; flex-wrap: nowrap; }
+.tip-note { padding: 8px 4px; }
+
+/* ===== 文本快传 ===== */
 .clip-box textarea { width: 100%; min-height: 92px; resize: vertical; }
+.clip-actions {
+  display: flex; justify-content: space-between; align-items: center;
+  margin-top: 8px; gap: 8px; flex-wrap: wrap;
+}
 .clip-item {
   border: 1px solid var(--border); border-radius: 8px; padding: 10px 12px;
   margin-top: 10px; background: var(--bg);
@@ -110,6 +132,8 @@ tr:last-child td { border-bottom: none; }
 .clip-meta { display: flex; justify-content: space-between; align-items: center; font-size: 12px; color: var(--muted); margin-bottom: 6px; }
 .clip-text { margin: 0; white-space: pre-wrap; word-break: break-all; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 13px; }
 .empty { text-align: center; color: var(--muted); padding: 28px 12px; font-size: 14px; }
+
+/* ===== 预览弹窗 ===== */
 .modal {
   position: fixed; inset: 0; background: rgba(0,0,0,0.72);
   display: none; align-items: center; justify-content: center; padding: 16px; z-index: 99;
@@ -123,9 +147,12 @@ tr:last-child td { border-bottom: none; }
   display: flex; justify-content: space-between; align-items: center;
   padding: 10px 14px; border-bottom: 1px solid var(--border); gap: 8px;
 }
+.preview-title { word-break: break-all; }
 .modal-body { padding: 14px; overflow: auto; text-align: center; }
 .modal-body img, .modal-body video { max-width: 100%; max-height: 70vh; border-radius: 6px; }
 .modal-body pre { text-align: left; white-space: pre-wrap; word-break: break-word; font-size: 13px; margin: 0; }
+
+/* ===== 轻提示与工具类 ===== */
 .toast {
   position: fixed; bottom: 18px; left: 50%; transform: translateX(-50%);
   background: #181c24; color: #fff; padding: 8px 16px; border-radius: 8px;
@@ -133,6 +160,8 @@ tr:last-child td { border-bottom: none; }
 }
 .toast.show { opacity: 0.95; }
 .hide { display: none !important; }
+
+/* ===== 响应式 ===== */
 @media (max-width: 680px) {
   .col-time, .col-size { display: none; }
   th, td { padding: 8px 4px; }
@@ -147,68 +176,72 @@ tr:last-child td { border-bottom: none; }
       <span class="disk" id="diskInfo">加载中...</span>
     </div>
     <div class="tabs">
-      <button class="tab active" id="tabFiles">文件管理</button>
-      <button class="tab" id="tabClip">文本快传</button>
+      <button type="button" class="tab active" id="tabFiles">文件管理</button>
+      <button type="button" class="tab" id="tabClip">文本快传</button>
     </div>
   </header>
 
-  <section id="panelFiles">
-    <div class="dropzone" id="dropzone">
-      <div>拖拽文件到这里上传，或点击选择多个文件（直写磁盘，支持大文件）</div>
-      <input type="file" id="fileInput" multiple class="hide">
-      <div class="progress-list" id="progressList"></div>
-    </div>
+  <main>
+    <section id="panelFiles" aria-label="文件管理">
+      <div class="dropzone" id="dropzone">
+        <div>拖拽文件到这里上传，或点击选择多个文件（直写磁盘，支持大文件）</div>
+        <input type="file" id="fileInput" multiple class="hide">
+        <div class="progress-list" id="progressList"></div>
+      </div>
 
-    <div class="card">
-      <div class="toolbar">
-        <div class="crumbs" id="crumbs"></div>
-        <div class="actions">
-          <input type="text" id="searchInput" placeholder="搜索当前目录..." style="width:160px">
-          <button class="btn" id="btnNewFolder">新建文件夹</button>
-          <button class="btn" id="btnRefresh">刷新</button>
+      <div class="card">
+        <div class="toolbar">
+          <div class="crumbs" id="crumbs"></div>
+          <div class="actions">
+            <input type="text" id="searchInput" class="search-input" placeholder="搜索当前目录...">
+            <button type="button" class="btn" id="btnNewFolder">新建文件夹</button>
+            <button type="button" class="btn" id="btnRefresh">刷新</button>
+          </div>
         </div>
       </div>
-    </div>
 
-    <div class="card" style="padding:0 10px;">
-      <table>
-        <thead>
-          <tr>
-            <th>名称</th>
-            <th class="col-size" style="width:100px">大小</th>
-            <th class="col-time" style="width:160px">修改时间</th>
-            <th style="width:190px">操作</th>
-          </tr>
-        </thead>
-        <tbody id="fileRows"></tbody>
-      </table>
-      <div class="empty hide" id="emptyFiles">当前目录为空，上传个文件试试</div>
-      <div class="disk" style="padding:8px 4px;">手机下载 APK/EXE 等文件提示“无法安全下载”时，请点“手机安全下载”（得到 .bin 文件），下载后在文件管理里把后缀改回原扩展名再安装。</div>
-    </div>
-  </section>
+      <div class="card table-card">
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th scope="col">名称</th>
+                <th scope="col" class="col-size col-size-w">大小</th>
+                <th scope="col" class="col-time col-time-w">修改时间</th>
+                <th scope="col" class="col-ops-w">操作</th>
+              </tr>
+            </thead>
+            <tbody id="fileRows"></tbody>
+          </table>
+        </div>
+        <div class="empty hide" id="emptyFiles">当前目录为空，上传个文件试试</div>
+        <div class="disk tip-note">手机下载 APK/EXE 等文件提示“无法安全下载”时，请点“手机安全下载”（得到 .bin 文件），下载后在文件管理里把后缀改回原扩展名再安装。</div>
+      </div>
+    </section>
 
-  <section id="panelClip" class="hide">
-    <div class="card clip-box">
-      <textarea id="clipInput" placeholder="粘贴文本、链接、代码或临时笔记，手机电脑打开同一页面即可一键复制..."></textarea>
-      <div style="display:flex;justify-content:space-between;align-items:center;margin-top:8px;gap:8px;flex-wrap:wrap;">
-        <span class="disk">最多保留最近 30 条记录</span>
-        <div class="actions">
-          <button class="btn btn-danger" id="btnClearClips">清空全部</button>
-          <button class="btn btn-primary" id="btnSendClip">发送快传</button>
+    <section id="panelClip" class="hide" aria-label="文本快传">
+      <div class="card clip-box">
+        <textarea id="clipInput" placeholder="粘贴文本、链接、代码或临时笔记，手机电脑打开同一页面即可一键复制..."></textarea>
+        <div class="clip-actions">
+          <span class="disk">最多保留最近 30 条记录</span>
+          <div class="actions">
+            <button type="button" class="btn btn-danger" id="btnClearClips">清空全部</button>
+            <button type="button" class="btn btn-primary" id="btnSendClip">发送快传</button>
+          </div>
         </div>
       </div>
-    </div>
-    <div id="clipList"></div>
-  </section>
+      <div id="clipList"></div>
+    </section>
+  </main>
 </div>
 
-<div class="modal" id="previewModal">
+<div class="modal" id="previewModal" role="dialog" aria-modal="true" aria-labelledby="previewTitle">
   <div class="modal-inner">
     <div class="modal-head">
-      <strong id="previewTitle" style="word-break:break-all;">预览</strong>
+      <strong id="previewTitle" class="preview-title">预览</strong>
       <div class="actions">
         <a class="btn btn-primary" id="previewDownload" href="#">下载</a>
-        <button class="btn" id="btnClosePreview">关闭</button>
+        <button type="button" class="btn" id="btnClosePreview">关闭</button>
       </div>
     </div>
     <div class="modal-body" id="previewBody"></div>
