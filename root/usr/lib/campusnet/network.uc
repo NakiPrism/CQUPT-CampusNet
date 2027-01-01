@@ -193,6 +193,175 @@ function set_line_mac(iface, mac) {
 	return true;
 }
 
+// Build the IPv4 MACVLAN device/interface, wan zone membership and mwan3
+// interface/member/policy sections in their original order. Returns the
+// allocated metric, or null when the firewall wan zone is missing.
+function write_v4_line_config(ctx, globals, iface, dev, base_dev, mac, pol, member, weight) {
+	let dev_sec = 'cn_' + dev;
+	ctx.set('network', dev_sec, 'device');
+	ctx.set('network', dev_sec, 'name', dev);
+	ctx.set('network', dev_sec, 'type', 'macvlan');
+	ctx.set('network', dev_sec, 'ifname', base_dev);
+	ctx.set('network', dev_sec, 'mode', globals.macvlan_mode || 'vepa');
+	ctx.set('network', dev_sec, 'macaddr', mac);
+	ctx.set('network', dev_sec, 'campusnet', '1');
+
+	let metric = next_free_metric(ctx);
+	ctx.set('network', iface, 'interface');
+	ctx.set('network', iface, 'device', dev);
+	ctx.set('network', iface, 'proto', 'dhcp');
+	ctx.set('network', iface, 'metric', metric);
+	ctx.set('network', iface, 'peerdns', '0');
+	ctx.set('network', iface, 'sendclientid', 'hardware');
+	ctx.set('network', iface, 'campusnet', '1');
+
+	if (!ensure_wan_zone(ctx, iface)) return null;
+
+	ctx.set('mwan3', iface, 'interface');
+	ctx.set('mwan3', iface, 'enabled', '1');
+	ctx.set('mwan3', iface, 'family', 'ipv4');
+	ctx.set('mwan3', iface, 'track_method', globals.mwan3_track_method || 'httping');
+	ctx.set('mwan3', iface, 'track_ip', globals.mwan3_track_ip);
+	ctx.set('mwan3', iface, 'reliability', '1');
+	ctx.set('mwan3', iface, 'count', '1');
+	ctx.set('mwan3', iface, 'size', '56');
+	ctx.set('mwan3', iface, 'timeout', '5');
+	ctx.set('mwan3', iface, 'interval', '10');
+	ctx.set('mwan3', iface, 'failure_interval', '5');
+	ctx.set('mwan3', iface, 'recovery_interval', '5');
+	ctx.set('mwan3', iface, 'down', '6');
+	ctx.set('mwan3', iface, 'up', '2');
+	ctx.set('mwan3', iface, 'httping_ssl', '0');
+	ctx.set('mwan3', iface, 'initial_state', 'offline');
+	ctx.set('mwan3', iface, 'check_quality', '1');
+	ctx.set('mwan3', iface, 'failure_latency', '400');
+	ctx.set('mwan3', iface, 'recovery_latency', '200');
+	ctx.set('mwan3', iface, 'failure_loss', '40');
+	ctx.set('mwan3', iface, 'recovery_loss', '10');
+	ctx.set('mwan3', iface, 'campusnet', '1');
+
+	ctx.set('mwan3', member, 'member');
+	ctx.set('mwan3', member, 'interface', iface);
+	ctx.set('mwan3', member, 'metric', '1');
+	ctx.set('mwan3', member, 'weight', to_str(weight));
+
+	let members = ctx.get('mwan3', pol, 'use_member') || [];
+	if (type(members) == 'string') members = split(trim(members), /[ \t]+/);
+	if (index(members, member) < 0) push(members, member);
+	ctx.set('mwan3', pol, 'use_member', members);
+	return metric;
+}
+
+// Optional companion IPv6 multi-WAN interface (<iface>_6) with unique DUID-LL
+// & SADR coexistence. Returns the created v6 interface name.
+function write_v6_line_config(ctx, iface, dev, mac, weight, metric) {
+	let v6_iface = iface + '_6';
+	let duid = '00030001' + normalize_mac_raw(mac);
+	let m6 = int(metric) + 100;
+	ctx.set('network', v6_iface, 'interface');
+	ctx.set('network', v6_iface, 'device', dev);
+	ctx.set('network', v6_iface, 'proto', 'dhcpv6');
+	ctx.set('network', v6_iface, 'reqaddress', 'try');
+	ctx.set('network', v6_iface, 'reqprefix', 'no');
+	ctx.set('network', v6_iface, 'sourcefilter', '1');
+	ctx.set('network', v6_iface, 'peerdns', '0');
+	ctx.set('network', v6_iface, 'clientid', duid);
+	ctx.set('network', v6_iface, 'metric', to_str(m6));
+	ctx.set('network', v6_iface, 'campusnet', '1');
+
+	ensure_wan_zone(ctx, v6_iface);
+
+	let v6_member = v6_iface + '_m1_w' + to_str(weight);
+	ctx.set('mwan3', v6_iface, 'interface');
+	ctx.set('mwan3', v6_iface, 'enabled', '1');
+	ctx.set('mwan3', v6_iface, 'family', 'ipv6');
+	ctx.set('mwan3', v6_iface, 'track_method', 'ping');
+	// `2402:4e00::` is unreachable from the campus IPv6 network (100% loss); use the
+	// IPv6-reachable baidu target (0% loss on every line) as the second probe instead.
+	ctx.set('mwan3', v6_iface, 'track_ip', [ '2400:3200::1', 'www.baidu.com' ]);
+	ctx.set('mwan3', v6_iface, 'reliability', '1');
+	ctx.set('mwan3', v6_iface, 'count', '2');
+	ctx.set('mwan3', v6_iface, 'size', '56');
+	ctx.set('mwan3', v6_iface, 'timeout', '3');
+	ctx.set('mwan3', v6_iface, 'interval', '15');
+	ctx.set('mwan3', v6_iface, 'failure_interval', '5');
+	ctx.set('mwan3', v6_iface, 'recovery_interval', '5');
+	ctx.set('mwan3', v6_iface, 'down', '5');
+	ctx.set('mwan3', v6_iface, 'up', '2');
+	ctx.set('mwan3', v6_iface, 'initial_state', 'offline');
+	ctx.set('mwan3', v6_iface, 'check_quality', '1');
+	ctx.set('mwan3', v6_iface, 'failure_latency', '350');
+	ctx.set('mwan3', v6_iface, 'recovery_latency', '150');
+	ctx.set('mwan3', v6_iface, 'failure_loss', '40');
+	ctx.set('mwan3', v6_iface, 'recovery_loss', '10');
+	ctx.set('mwan3', v6_iface, 'snat6', '1');
+	ctx.set('mwan3', v6_iface, 'campusnet', '1');
+
+	ctx.set('mwan3', v6_member, 'member');
+	ctx.set('mwan3', v6_member, 'interface', v6_iface);
+	ctx.set('mwan3', v6_member, 'metric', '1');
+	ctx.set('mwan3', v6_member, 'weight', to_str(weight));
+
+	if (!ctx.get('mwan3', 'balanced6')) {
+		ctx.set('mwan3', 'balanced6', 'policy');
+		ctx.set('mwan3', 'balanced6', 'last_resort', 'default');
+	}
+	let m6_list = ctx.get('mwan3', 'balanced6', 'use_member') || [];
+	if (type(m6_list) == 'string') m6_list = split(trim(m6_list), /[ \t]+/);
+	if (index(m6_list, v6_member) < 0) push(m6_list, v6_member);
+	ctx.set('mwan3', 'balanced6', 'use_member', m6_list);
+
+	if (!ctx.get('mwan3', 'default_rule_v6')) {
+		ctx.set('mwan3', 'default_rule_v6', 'rule');
+		ctx.set('mwan3', 'default_rule_v6', 'family', 'ipv6');
+		ctx.set('mwan3', 'default_rule_v6', 'dest_ip', '::/0');
+		ctx.set('mwan3', 'default_rule_v6', 'proto', 'all');
+		ctx.set('mwan3', 'default_rule_v6', 'sticky', '0');
+		ctx.set('mwan3', 'default_rule_v6', 'use_policy', 'balanced6');
+	}
+	return v6_iface;
+}
+
+// Remove the IPv4 mwan3 member(s) of one line from its policy and disable the
+// mwan3 interface (kept instead of deleted to avoid shifting live slots).
+function detach_v4_members(ctx, policy, iface) {
+	let members_to_del = [];
+	ctx.foreach('mwan3', 'member', (s) => {
+		if (s.interface == iface) push(members_to_del, s['.name']);
+	});
+	let pol_members = ctx.get('mwan3', policy, 'use_member') || [];
+	if (type(pol_members) == 'string') pol_members = split(trim(pol_members), /[ \t]+/);
+	let next_pol = filter(pol_members, (m) => index(members_to_del, m) < 0);
+	ctx.set('mwan3', policy, 'use_member', next_pol);
+	for (let m in members_to_del) ctx.delete('mwan3', m);
+
+	if (ctx.get('mwan3', iface)) {
+		ctx.set('mwan3', iface, 'enabled', '0');
+	}
+}
+
+// Tear down the companion IPv6 interface (<iface>_6) if created by campusnet.
+function detach_v6_companion(ctx, iface) {
+	let v6_iface = iface + '_6';
+	if (ctx.get('network', v6_iface, 'campusnet') == '1') {
+		exec_cmd('mwan3 ifdown ' + shell_quote(v6_iface));
+		exec_cmd('ubus call network.interface.' + shell_quote(v6_iface) + ' down');
+		let v6_del = [];
+		ctx.foreach('mwan3', 'member', (s) => {
+			if (s.interface == v6_iface) push(v6_del, s['.name']);
+		});
+		let pol6 = ctx.get('mwan3', 'balanced6', 'use_member') || [];
+		if (type(pol6) == 'string') pol6 = split(trim(pol6), /[ \t]+/);
+		if (length(pol6) > 0) {
+			ctx.set('mwan3', 'balanced6', 'use_member', filter(pol6, (m) => index(v6_del, m) < 0));
+		}
+		for (let m in v6_del) ctx.delete('mwan3', m);
+		if (ctx.get('mwan3', v6_iface)) ctx.set('mwan3', v6_iface, 'enabled', '0');
+		remove_from_wan_zone(ctx, v6_iface);
+		ctx.delete('network', v6_iface);
+	}
+}
+
 function add_virtual_line(globals, opts) {
 	let base_dev = discover_base_device(globals);
 	if (!is_safe_dev(base_dev) || !fs.stat('/sys/class/net/' + base_dev)) {
@@ -215,128 +384,13 @@ function add_virtual_line(globals, opts) {
 	try {
 		ensure_mwan3_base(ctx, globals);
 
-		let dev_sec = 'cn_' + dev;
-		ctx.set('network', dev_sec, 'device');
-		ctx.set('network', dev_sec, 'name', dev);
-		ctx.set('network', dev_sec, 'type', 'macvlan');
-		ctx.set('network', dev_sec, 'ifname', base_dev);
-		ctx.set('network', dev_sec, 'mode', globals.macvlan_mode || 'vepa');
-		ctx.set('network', dev_sec, 'macaddr', mac);
-		ctx.set('network', dev_sec, 'campusnet', '1');
-
-		let metric = next_free_metric(ctx);
-		ctx.set('network', iface, 'interface');
-		ctx.set('network', iface, 'device', dev);
-		ctx.set('network', iface, 'proto', 'dhcp');
-		ctx.set('network', iface, 'metric', metric);
-		ctx.set('network', iface, 'peerdns', '0');
-		ctx.set('network', iface, 'sendclientid', 'hardware');
-		ctx.set('network', iface, 'campusnet', '1');
-
-		if (!ensure_wan_zone(ctx, iface)) {
-			die('未找到 firewall wan 区域');
-		}
-
-		ctx.set('mwan3', iface, 'interface');
-		ctx.set('mwan3', iface, 'enabled', '1');
-		ctx.set('mwan3', iface, 'family', 'ipv4');
-		ctx.set('mwan3', iface, 'track_method', globals.mwan3_track_method || 'httping');
-		ctx.set('mwan3', iface, 'track_ip', globals.mwan3_track_ip);
-		ctx.set('mwan3', iface, 'reliability', '1');
-		ctx.set('mwan3', iface, 'count', '1');
-		ctx.set('mwan3', iface, 'size', '56');
-		ctx.set('mwan3', iface, 'timeout', '5');
-		ctx.set('mwan3', iface, 'interval', '10');
-		ctx.set('mwan3', iface, 'failure_interval', '5');
-		ctx.set('mwan3', iface, 'recovery_interval', '5');
-		ctx.set('mwan3', iface, 'down', '6');
-		ctx.set('mwan3', iface, 'up', '2');
-		ctx.set('mwan3', iface, 'httping_ssl', '0');
-		ctx.set('mwan3', iface, 'initial_state', 'offline');
-		ctx.set('mwan3', iface, 'check_quality', '1');
-		ctx.set('mwan3', iface, 'failure_latency', '400');
-		ctx.set('mwan3', iface, 'recovery_latency', '200');
-		ctx.set('mwan3', iface, 'failure_loss', '40');
-		ctx.set('mwan3', iface, 'recovery_loss', '10');
-		ctx.set('mwan3', iface, 'campusnet', '1');
-
-		ctx.set('mwan3', member, 'member');
-		ctx.set('mwan3', member, 'interface', iface);
-		ctx.set('mwan3', member, 'metric', '1');
-		ctx.set('mwan3', member, 'weight', to_str(weight));
-
-		let members = ctx.get('mwan3', pol, 'use_member') || [];
-		if (type(members) == 'string') members = split(trim(members), /[ \t]+/);
-		if (index(members, member) < 0) push(members, member);
-		ctx.set('mwan3', pol, 'use_member', members);
+		let metric = write_v4_line_config(ctx, globals, iface, dev, base_dev, mac, pol, member, weight);
+		if (!metric) die('未找到 firewall wan 区域');
 
 		// Optional companion IPv6 multi-WAN interface (<iface>_6) with unique DUID-LL & SADR coexistence
 		let v6_iface = null;
 		if (globals.ipv6_multiwan) {
-			v6_iface = iface + '_6';
-			let duid = '00030001' + normalize_mac_raw(mac);
-			let m6 = int(metric) + 100;
-			ctx.set('network', v6_iface, 'interface');
-			ctx.set('network', v6_iface, 'device', dev);
-			ctx.set('network', v6_iface, 'proto', 'dhcpv6');
-			ctx.set('network', v6_iface, 'reqaddress', 'try');
-			ctx.set('network', v6_iface, 'reqprefix', 'no');
-			ctx.set('network', v6_iface, 'sourcefilter', '1');
-			ctx.set('network', v6_iface, 'peerdns', '0');
-			ctx.set('network', v6_iface, 'clientid', duid);
-			ctx.set('network', v6_iface, 'metric', to_str(m6));
-			ctx.set('network', v6_iface, 'campusnet', '1');
-
-			ensure_wan_zone(ctx, v6_iface);
-
-			let v6_member = v6_iface + '_m1_w' + to_str(weight);
-			ctx.set('mwan3', v6_iface, 'interface');
-			ctx.set('mwan3', v6_iface, 'enabled', '1');
-			ctx.set('mwan3', v6_iface, 'family', 'ipv6');
-			ctx.set('mwan3', v6_iface, 'track_method', 'ping');
-			// `2402:4e00::` is unreachable from the campus IPv6 network (100% loss); use the
-			// IPv6-reachable baidu target (0% loss on every line) as the second probe instead.
-			ctx.set('mwan3', v6_iface, 'track_ip', [ '2400:3200::1', 'www.baidu.com' ]);
-			ctx.set('mwan3', v6_iface, 'reliability', '1');
-			ctx.set('mwan3', v6_iface, 'count', '2');
-			ctx.set('mwan3', v6_iface, 'size', '56');
-			ctx.set('mwan3', v6_iface, 'timeout', '3');
-			ctx.set('mwan3', v6_iface, 'interval', '15');
-			ctx.set('mwan3', v6_iface, 'failure_interval', '5');
-			ctx.set('mwan3', v6_iface, 'recovery_interval', '5');
-			ctx.set('mwan3', v6_iface, 'down', '5');
-			ctx.set('mwan3', v6_iface, 'up', '2');
-			ctx.set('mwan3', v6_iface, 'initial_state', 'offline');
-			ctx.set('mwan3', v6_iface, 'check_quality', '1');
-			ctx.set('mwan3', v6_iface, 'failure_latency', '350');
-			ctx.set('mwan3', v6_iface, 'recovery_latency', '150');
-			ctx.set('mwan3', v6_iface, 'failure_loss', '40');
-			ctx.set('mwan3', v6_iface, 'recovery_loss', '10');
-			ctx.set('mwan3', v6_iface, 'snat6', '1');
-			ctx.set('mwan3', v6_iface, 'campusnet', '1');
-
-			ctx.set('mwan3', v6_member, 'member');
-			ctx.set('mwan3', v6_member, 'interface', v6_iface);
-			ctx.set('mwan3', v6_member, 'metric', '1');
-			ctx.set('mwan3', v6_member, 'weight', to_str(weight));
-
-			if (!ctx.get('mwan3', 'balanced6')) {
-				ctx.set('mwan3', 'balanced6', 'policy');
-				ctx.set('mwan3', 'balanced6', 'last_resort', 'default');
-			}
-			let m6_list = ctx.get('mwan3', 'balanced6', 'use_member') || [];
-			if (type(m6_list) == 'string') m6_list = split(trim(m6_list), /[ \t]+/);
-			if (index(m6_list, v6_member) < 0) push(m6_list, v6_member);
-			ctx.set('mwan3', 'balanced6', 'use_member', m6_list);
-
-			if (!ctx.get('mwan3', 'default_rule_v6')) {
-				ctx.set('mwan3', 'default_rule_v6', 'rule');
-				ctx.set('mwan3', 'default_rule_v6', 'family', 'ipv6');
-				ctx.set('mwan3', 'default_rule_v6', 'dest_ip', '::/0');
-				ctx.set('mwan3', 'default_rule_v6', 'proto', 'all');
-				ctx.set('mwan3', 'default_rule_v6', 'sticky', '0');
-				ctx.set('mwan3', 'default_rule_v6', 'use_policy', 'balanced6');
-			}
+			v6_iface = write_v6_line_config(ctx, iface, dev, mac, weight, metric);
 		}
 
 		ctx.commit('network');
@@ -387,40 +441,8 @@ function delete_virtual_line(globals, iface) {
 		exec_cmd('mwan3 ifdown ' + shell_quote(iface));
 		exec_cmd('ubus call network.interface.' + shell_quote(iface) + ' down');
 
-		let members_to_del = [];
-		ctx.foreach('mwan3', 'member', (s) => {
-			if (s.interface == iface) push(members_to_del, s['.name']);
-		});
-		let pol_members = ctx.get('mwan3', pol, 'use_member') || [];
-		if (type(pol_members) == 'string') pol_members = split(trim(pol_members), /[ \t]+/);
-		let next_pol = filter(pol_members, (m) => index(members_to_del, m) < 0);
-		ctx.set('mwan3', pol, 'use_member', next_pol);
-		for (let m in members_to_del) ctx.delete('mwan3', m);
-
-		// Disable mwan3 interface instead of deleting to avoid shifting live slots
-		if (ctx.get('mwan3', iface)) {
-			ctx.set('mwan3', iface, 'enabled', '0');
-		}
-
-		// Tear down companion IPv6 interface (<iface>_6) if created by campusnet
-		let v6_iface = iface + '_6';
-		if (ctx.get('network', v6_iface, 'campusnet') == '1') {
-			exec_cmd('mwan3 ifdown ' + shell_quote(v6_iface));
-			exec_cmd('ubus call network.interface.' + shell_quote(v6_iface) + ' down');
-			let v6_del = [];
-			ctx.foreach('mwan3', 'member', (s) => {
-				if (s.interface == v6_iface) push(v6_del, s['.name']);
-			});
-			let pol6 = ctx.get('mwan3', 'balanced6', 'use_member') || [];
-			if (type(pol6) == 'string') pol6 = split(trim(pol6), /[ \t]+/);
-			if (length(pol6) > 0) {
-				ctx.set('mwan3', 'balanced6', 'use_member', filter(pol6, (m) => index(v6_del, m) < 0));
-			}
-			for (let m in v6_del) ctx.delete('mwan3', m);
-			if (ctx.get('mwan3', v6_iface)) ctx.set('mwan3', v6_iface, 'enabled', '0');
-			remove_from_wan_zone(ctx, v6_iface);
-			ctx.delete('network', v6_iface);
-		}
+		detach_v4_members(ctx, pol, iface);
+		detach_v6_companion(ctx, iface);
 
 		remove_from_wan_zone(ctx, iface);
 		ctx.delete('network', iface);
