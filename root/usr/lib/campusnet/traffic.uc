@@ -65,7 +65,8 @@ function ensure_ingress(base_dev) {
 }
 
 function extract_mark_recursive(node) {
-	if (type(node) == 'number') {
+	// ucode reports JSON/arithmetic numerics as int or double (not number).
+	if (type(node) == 'int' || type(node) == 'double') {
 		if (node > 0 && node < 0x3d00 && (node % 256) == 0) return node;
 		return 0;
 	}
@@ -83,6 +84,18 @@ function extract_mark_recursive(node) {
 	return 0;
 }
 
+function policy_member_weight(line_weights, iface, fallback) {
+	let weight = (line_weights && line_weights[iface]) ? int(line_weights[iface]) : int(fallback || 1);
+	if (weight < 1) weight = 1;
+	return weight;
+}
+
+function append_policy_member(result, seen, iface, mark_val, weight) {
+	if (mark_val <= 0 || mark_val >= 0x3d00 || (mark_val % 256) != 0 || seen[iface]) return;
+	seen[iface] = true;
+	push(result, { iface, mark: sprintf('0x%x', mark_val), weight });
+}
+
 function parse_mwan3_policy_text(policy_text, line_weights) {
 	let result = [];
 	let seen = {};
@@ -94,12 +107,8 @@ function parse_mwan3_policy_text(policy_text, line_weights) {
 		let mm = match(s, /0x0*([1-9a-fA-F][0-9a-fA-F]*00)/);
 		if (!mm) continue;
 		let mark_val = hex(mm[1]);
-		let weight = (line_weights && line_weights[iface]) ? int(line_weights[iface]) : int(cm[2] || 1);
-		if (weight < 1) weight = 1;
-		if (mark_val > 0 && mark_val < 0x3d00 && (mark_val % 256) == 0 && !seen[iface]) {
-			seen[iface] = true;
-			push(result, { iface, mark: sprintf('0x%x', mark_val), weight });
-		}
+		let weight = policy_member_weight(line_weights, iface, cm[2]);
+		append_policy_member(result, seen, iface, mark_val, weight);
 	}
 	return result;
 }
@@ -116,8 +125,7 @@ function parse_mwan3_policy_json(policy_json, line_weights) {
 		let cm = match(comment, /^([A-Za-z0-9_]+)[ \t]+([0-9]+)[ \t]+([0-9]+)$/);
 		if (!cm) continue;
 		let iface = cm[1];
-		let weight = (line_weights && line_weights[iface]) ? int(line_weights[iface]) : int(cm[2] || 1);
-		if (weight < 1) weight = 1;
+		let weight = policy_member_weight(line_weights, iface, cm[2]);
 		let mark_val = 0;
 		for (let ex in rule.expr) {
 			if (ex.mangle && ex.mangle.value != null) {
@@ -125,10 +133,7 @@ function parse_mwan3_policy_json(policy_json, line_weights) {
 				if (mark_val > 0) break;
 			}
 		}
-		if (mark_val > 0 && mark_val < 0x3d00 && (mark_val % 256) == 0 && !seen[iface]) {
-			seen[iface] = true;
-			push(result, { iface, mark: sprintf('0x%x', mark_val), weight });
-		}
+		append_policy_member(result, seen, iface, mark_val, weight);
 	}
 	return result;
 }
@@ -349,6 +354,59 @@ function discover_online_members(cfg) {
 	return result;
 }
 
+// Universal mwan3 member discovery first, then the `nft -j` / text fallback on
+// inet mwan3 (works for both ip mangle and inet mwan3 installations).
+function discover_policy_members(cfg, mw_tbl, weights) {
+	// 1. Try universal `mwan3 interfaces` + `ip -4 rule` discovery (works on both ip mangle & inet mwan3)
+	let members = discover_online_members(cfg);
+
+	// 2. Fallback to `nft -j` on `inet mwan3` if needed
+	if (length(members) == 0 && mw_tbl.family == 'inet') {
+		let pol = cfg.globals.mwan3_policy || 'balanced';
+		let chain_name = 'mwan3_policy_' + pol;
+		let pr = exec_cmd(`nft -j list chain ${mw_tbl.family} ${mw_tbl.table} ${shell_quote(chain_name)}`);
+		members = pr.rc == 0 ? parse_mwan3_policy_json(pr.raw_out, weights) : [];
+		if (length(members) == 0) {
+			let pt = exec_cmd(`nft list chain ${mw_tbl.family} ${mw_tbl.table} ${shell_quote(chain_name)}`);
+			if (pt.rc == 0) members = parse_mwan3_policy_text(pt.raw_out, weights);
+		}
+	}
+	return members;
+}
+
+// Apply per-line download/upload CAKE queues for the discovered online members.
+// Caller has already ensured IFB_STATE exists.
+function apply_cake_members(members, by_iface, globals, base_dev) {
+	let active_idx = {};
+	if (is_safe_dev(base_dev)) {
+		ensure_ingress(base_dev);
+	}
+	let total_up = 0;
+	for (let m in members) {
+		let ml = by_iface[m.iface];
+		let u = ml ? ml.up_mbit : globals.default_up_mbit;
+		if (u > 0) total_up += u;
+	}
+	if (total_up > 2400) total_up = 2400;
+
+	let cake_devs = list_cake_devs();
+	for (let i = 0; i < length(members); i++) {
+		let m = members[i];
+		let l = by_iface[m.iface];
+		let rt = (m.dev && m.ip) ? { dev: m.dev, ip: m.ip } : resolve_iface_runtime(m.iface, l?.device);
+		if (!rt.dev || !rt.ip) continue;
+		let down = l ? l.down_mbit : globals.default_down_mbit;
+		let up = l ? l.up_mbit : globals.default_up_mbit;
+		// Parent physical NIC carries egress of all MACVLAN children too; never cap it to a single line!
+		let eff_up = (rt.dev == base_dev && length(members) > 1 && total_up > up) ? total_up : up;
+		apply_cake_for_line(i, m.iface, base_dev, rt.dev, rt.ip, down, eff_up, globals.cake_diffserv, globals.cake_rtt, cake_devs);
+		active_idx[to_str(i)] = true;
+	}
+	for (let i = 0; i < 20; i++) {
+		if (!active_idx[to_str(i)]) remove_slot(i);
+	}
+}
+
 // Only log when the effective flow-control state actually changes (was every sync tick,
 // which flooded the 450-line RAM log with a debug line per minute and evicted real events).
 function note_sync_log(key, msg) {
@@ -382,20 +440,7 @@ function sync_traffic(cfg) {
 		return { phase: 'waiting', active_lines: 0, offload };
 	}
 
-	// 1. Try universal `mwan3 interfaces` + `ip -4 rule` discovery (works on both ip mangle & inet mwan3)
-	let members = discover_online_members(cfg);
-
-	// 2. Fallback to `nft -j` on `inet mwan3` if needed
-	if (length(members) == 0 && mw_tbl.family == 'inet') {
-		let pol = globals.mwan3_policy || 'balanced';
-		let chain_name = 'mwan3_policy_' + pol;
-		let pr = exec_cmd(`nft -j list chain ${mw_tbl.family} ${mw_tbl.table} ${shell_quote(chain_name)}`);
-		members = pr.rc == 0 ? parse_mwan3_policy_json(pr.raw_out, weights) : [];
-		if (length(members) == 0) {
-			let pt = exec_cmd(`nft list chain ${mw_tbl.family} ${mw_tbl.table} ${shell_quote(chain_name)}`);
-			if (pt.rc == 0) members = parse_mwan3_policy_text(pt.raw_out, weights);
-		}
-	}
+	let members = discover_policy_members(cfg, mw_tbl, weights);
 
 	if (length(members) == 0) {
 		invalidate_detect_cache();
@@ -411,35 +456,8 @@ function sync_traffic(cfg) {
 	}
 
 	ensure_dir(IFB_STATE, 0o700);
-	let active_idx = {};
 	if (globals.cake_enabled) {
-		if (is_safe_dev(base_dev)) {
-			ensure_ingress(base_dev);
-		}
-		let total_up = 0;
-		for (let m in members) {
-			let ml = by_iface[m.iface];
-			let u = ml ? ml.up_mbit : globals.default_up_mbit;
-			if (u > 0) total_up += u;
-		}
-		if (total_up > 2400) total_up = 2400;
-
-		let cake_devs = list_cake_devs();
-		for (let i = 0; i < length(members); i++) {
-			let m = members[i];
-			let l = by_iface[m.iface];
-			let rt = (m.dev && m.ip) ? { dev: m.dev, ip: m.ip } : resolve_iface_runtime(m.iface, l?.device);
-			if (!rt.dev || !rt.ip) continue;
-			let down = l ? l.down_mbit : globals.default_down_mbit;
-			let up = l ? l.up_mbit : globals.default_up_mbit;
-			// Parent physical NIC carries egress of all MACVLAN children too; never cap it to a single line!
-			let eff_up = (rt.dev == base_dev && length(members) > 1 && total_up > up) ? total_up : up;
-			apply_cake_for_line(i, m.iface, base_dev, rt.dev, rt.ip, down, eff_up, globals.cake_diffserv, globals.cake_rtt, cake_devs);
-			active_idx[to_str(i)] = true;
-		}
-		for (let i = 0; i < 20; i++) {
-			if (!active_idx[to_str(i)]) remove_slot(i);
-		}
+		apply_cake_members(members, by_iface, globals, base_dev);
 	} else {
 		reset_cake(base_dev);
 	}

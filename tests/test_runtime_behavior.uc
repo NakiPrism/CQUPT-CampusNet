@@ -7,6 +7,7 @@ import {
 } from '/usr/lib/campusnet/common.uc';
 import { is_valid_secret } from '/usr/lib/campusnet/vault.uc';
 import { valid_int, validate_global_args, validate_line_metrics } from '/usr/lib/campusnet/validate.uc';
+import { parse_mwan3_policy_text, parse_mwan3_policy_json } from '/usr/lib/campusnet/traffic.uc';
 
 let failed = 0;
 function check(name, cond) {
@@ -86,6 +87,48 @@ check('line_weight_nan', validate_line_metrics({ weight: 'abc' }) == 'MWAN3 权�
 check('line_down_high', validate_line_metrics({ down_mbit: '10001' }) == '下行 CAKE 带宽需为 0–10000 之间的整数（0 表示跟随全局默认）');
 check('line_up_high', validate_line_metrics({ up_mbit: '10001' }) == '上行 CAKE 带宽需为 0–10000 之间的整数（0 表示跟随全局默认）');
 check('line_metrics_order', validate_line_metrics({ weight: '0', down_mbit: '10001' }) == 'MWAN3 权重需为 1–100 之间的整数');
+
+let policy_text = join('\n', [
+	'chain mwan3_policy_balanced {',
+	'    meta mark set meta mark | 0x3c00 comment "wan 7 3"',
+	'    meta mark set meta mark | 0x0100 comment "vwan2 0 5"',
+	'    meta mark set meta mark | 0x3d00 comment "badmark 2 2"',
+	'    meta mark set meta mark | 0x3c00 comment "wan 9 9"',
+	'    meta mark set meta mark | 0x3b00 comment "vwan3 4 4"',
+	'    meta mark set meta mark | 0x3c01 comment "vwan4 2 2"',
+	'}',
+]);
+let parsed_text = parse_mwan3_policy_text(policy_text, { wan: 5 });
+check('policy_text_count', length(parsed_text) == 3);
+check('policy_text_wan', parsed_text[0].iface == 'wan' && parsed_text[0].weight == 5 && parsed_text[0].mark == '0x3c00');
+check('policy_text_vwan2', parsed_text[1].iface == 'vwan2' && parsed_text[1].weight == 1 && parsed_text[1].mark == '0x100');
+check('policy_text_vwan3', parsed_text[2].iface == 'vwan3' && parsed_text[2].weight == 4 && parsed_text[2].mark == '0x3b00');
+check('policy_text_empty', length(parse_mwan3_policy_text('', {})) == 0);
+
+let policy_json = {
+	nftables: [
+		{ rule: { comment: 'wan 7 3', expr: [ { mangle: { value: { op: '|', left: 0x3c00, right: 0 } } } ] } },
+		{ rule: { comment: 'vwan2 0 5', expr: [ { mangle: { value: [ 0, { nested: 0x100 } ] } } ] } },
+		{ rule: { comment: 'badmark 2 2', expr: [ { mangle: { value: 0x3d00 } } ] } },
+		{ rule: { comment: 'wan 9 9', expr: [ { mangle: { value: 0x3b00 } } ] } },
+		{ rule: { comment: 'vwan3 4 4', expr: [ { mangle: { value: 0x3b00 } } ] } },
+		{ rule: { comment: 'vwan4 2 2', expr: [ { mangle: { value: 0x3c01 } } ] } },
+	],
+};
+let parsed_json = parse_mwan3_policy_json(policy_json, { wan: 5 });
+check('policy_json_count', length(parsed_json) == 3);
+check('policy_json_wan', parsed_json[0].iface == 'wan' && parsed_json[0].weight == 5 && parsed_json[0].mark == '0x3c00');
+check('policy_json_vwan2', parsed_json[1].iface == 'vwan2' && parsed_json[1].weight == 1 && parsed_json[1].mark == '0x100');
+check('policy_json_vwan3', parsed_json[2].iface == 'vwan3' && parsed_json[2].weight == 4 && parsed_json[2].mark == '0x3b00');
+check('policy_json_string_count', length(parse_mwan3_policy_json(sprintf('%J', policy_json), { wan: 5 })) == 3);
+let policy_parity = length(parsed_text) == length(parsed_json);
+for (let i = 0; i < length(parsed_text) && policy_parity; i++) {
+	policy_parity = parsed_text[i].iface == parsed_json[i].iface &&
+		parsed_text[i].mark == parsed_json[i].mark &&
+		parsed_text[i].weight == parsed_json[i].weight;
+}
+check('policy_text_json_parity', policy_parity);
+check('policy_json_invalid', length(parse_mwan3_policy_json('not-json', {})) == 0);
 
 check('secret_ok', is_valid_secret('abc123'));
 check('secret_space_ok', is_valid_secret('a b'));
