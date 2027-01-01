@@ -510,20 +510,8 @@ function handle_upload(sock, req) {
 	send_json(sock, 200, { ok: true, name: dest.name, path: rel_out, size: written });
 }
 
-function handle_request(sock) {
-	conn_deadline = time() + REQ_DEADLINE;
-	let req = read_http_request(sock);
-	if (!req) return;
+function handle_static(sock, req) {
 	let p = req.path;
-	if (p == '/api/upload' || p == '/api/raw' || p == '/api/download') conn_deadline = time() + XFER_DEADLINE;
-
-	// Mutating requests must carry a custom header; cross-site browser pages cannot add it
-	// without a CORS preflight, which this server never grants (CSRF protection).
-	if (req.method == 'POST' && req.headers['x-landrop'] != '1') {
-		send_json(sock, 403, { ok: false, error: '缺少 X-Landrop 请求头' });
-		return;
-	}
-
 	if (p == '/favicon.ico') {
 		send_response(sock, 204, 'No Content', 'image/x-icon', '');
 		return;
@@ -549,198 +537,240 @@ function handle_request(sock) {
 		send_response(sock, 200, 'OK', 'application/javascript; charset=utf-8', js);
 		return;
 	}
+}
 
+function handle_info(sock) {
+	let hostname = trim(fs.readfile('/proc/sys/kernel/hostname') || 'OpenWrt');
+	send_json(sock, 200, {
+		ok: true,
+		hostname,
+		share_root: SHARE_ROOT,
+		bind: BIND_IP + ':' + to_str(PORT),
+		disk: get_disk_info(),
+	});
+}
+
+function handle_list(sock, req) {
+	let target = resolve_safe(req.query.path || '');
+	if (!target) {
+		send_json(sock, 400, { ok: false, error: '非法路径' });
+		return;
+	}
+	let dst = fs.stat(target.abs);
+	if (!dst || dst.type != 'directory') {
+		send_json(sock, 404, { ok: false, error: '目录不存在' });
+		return;
+	}
+	let entries = fs.lsdir(target.abs) || [];
+	let items = [];
+	for (let name in entries) {
+		if (name == '.' || name == '..' || substr(name, 0, 9) == '.landrop_') continue;
+		let full = target.abs + '/' + name;
+		let st = fs.lstat(full);
+		if (!st) continue;
+		let is_dir = st.type == 'directory';
+		push(items, {
+			name,
+			path: target.rel ? (target.rel + '/' + name) : name,
+			is_dir,
+			size: is_dir ? 0 : (st.size || 0),
+			mtime: st.mtime || 0,
+			mime: is_dir ? 'directory' : guess_mime(name),
+		});
+	}
+	sort(items, (a, b) => {
+		if (a.is_dir != b.is_dir) return a.is_dir ? -1 : 1;
+		let la = lc(a.name);
+		let lb = lc(b.name);
+		return la < lb ? -1 : (la > lb ? 1 : 0);
+	});
+	send_json(sock, 200, { ok: true, path: target.rel, items, disk: get_disk_info() });
+}
+
+function handle_download(sock, req, p) {
+	let target = resolve_safe(req.query.path || '');
+	if (!target || !target.rel) {
+		send_json(sock, 400, { ok: false, error: '非法路径' });
+		return;
+	}
+	handle_file_stream(sock, req, target.abs, p == '/api/download', p == '/api/download' && req.query.safe == '1');
+}
+
+function handle_mkdir(sock, req) {
+	let body = parse_json_safe(read_body_string(sock, req, MAX_JSON_BODY) || '');
+	if (!body || !body.name) {
+		send_json(sock, 400, { ok: false, error: '缺少目录名' });
+		return;
+	}
+	let base = resolve_safe(body.path || '');
+	let raw_name = to_str(body.name);
+	let name = trim(replace(raw_name, /[\/\\]/g, ''));
+	if (!base || index(raw_name, chr(0)) >= 0 || !name || name == '.' || name == '..' || substr(name, 0, 9) == '.landrop_') {
+		send_json(sock, 400, { ok: false, error: '非法目录名' });
+		return;
+	}
+	let full = base.abs + '/' + name;
+	if (fs.stat(full)) {
+		send_json(sock, 400, { ok: false, error: '同名文件或目录已存在' });
+		return;
+	}
+	if (!fs.mkdir(full, 0o755)) {
+		send_json(sock, 500, { ok: false, error: '创建目录失败' });
+		return;
+	}
+	send_json(sock, 200, { ok: true, name });
+}
+
+function handle_rename(sock, req) {
+	let body = parse_json_safe(read_body_string(sock, req, MAX_JSON_BODY) || '');
+	if (!body || !body.path || !body.new_name) {
+		send_json(sock, 400, { ok: false, error: '参数缺失' });
+		return;
+	}
+	let src = resolve_safe(body.path);
+	let raw_new = to_str(body.new_name);
+	let new_name = trim(replace(raw_new, /[\/\\]/g, ''));
+	if (!src || !src.rel || index(raw_new, chr(0)) >= 0 || !new_name || new_name == '.' || new_name == '..' || substr(new_name, 0, 9) == '.landrop_') {
+		send_json(sock, 400, { ok: false, error: '非法名称或路径' });
+		return;
+	}
+	let slash = rindex(src.abs, '/');
+	let parent = substr(src.abs, 0, slash);
+	let dst = parent + '/' + new_name;
+	if (fs.stat(dst)) {
+		send_json(sock, 400, { ok: false, error: '目标名称已存在' });
+		return;
+	}
+	if (!fs.rename(src.abs, dst)) {
+		send_json(sock, 500, { ok: false, error: '重命名失败' });
+		return;
+	}
+	send_json(sock, 200, { ok: true, new_name });
+}
+
+function handle_delete(sock, req) {
+	let body = parse_json_safe(read_body_string(sock, req, MAX_JSON_BODY) || '');
+	if (!body || !body.path) {
+		send_json(sock, 400, { ok: false, error: '缺少路径' });
+		return;
+	}
+	let target = resolve_safe(body.path);
+	if (!target || !target.rel) {
+		send_json(sock, 400, { ok: false, error: '不能删除根目录' });
+		return;
+	}
+	if (!remove_recursive(target.abs)) {
+		send_json(sock, 500, { ok: false, error: '删除失败' });
+		return;
+	}
+	send_json(sock, 200, { ok: true });
+}
+
+function handle_clip_get(sock) {
+	send_json(sock, 200, { ok: true, items: read_clips() });
+}
+
+function handle_clip_post(sock, req) {
+	let body = parse_json_safe(read_body_string(sock, req, MAX_JSON_BODY) || '');
+	if (!body) {
+		send_json(sock, 400, { ok: false, error: '无效请求' });
+		return;
+	}
+	// Only an owned lock is released below; lock contention returns before this point.
+	if (!clip_lock()) {
+		send_json(sock, 500, { ok: false, error: '快传记录繁忙，请稍后重试' });
+		return;
+	}
+	let code = 200;
+	let resp = null;
+	try {
+		let clips = read_clips();
+		if (body.action == 'delete' && body.id != null) {
+			let next = filter(clips, (c) => c.id != body.id);
+			write_clips(next);
+			resp = { ok: true, items: next };
+		} else if (body.action == 'clear') {
+			write_clips([]);
+			resp = { ok: true, items: [] };
+		} else {
+			let text = to_str(body.text || '');
+			if (!trim(text)) {
+				code = 400;
+				resp = { ok: false, error: '内容不能为空' };
+			} else {
+				let item = {
+					id: sprintf('%d_%s', time(), rand_hex(3)),
+					text: substr(text, 0, 65536),
+					ts: time(),
+					sender: req.headers['x-sender'] || '',
+				};
+				unshift(clips, item);
+				if (length(clips) > MAX_CLIPS) clips = slice(clips, 0, MAX_CLIPS);
+				write_clips(clips);
+				resp = { ok: true, items: clips };
+			}
+		}
+	} catch (e) {
+		code = 500;
+		resp = { ok: false, error: to_str(e) };
+	}
+	clip_unlock();
+	send_json(sock, code, resp);
+}
+
+function handle_request(sock) {
+	conn_deadline = time() + REQ_DEADLINE;
+	let req = read_http_request(sock);
+	if (!req) return;
+	let p = req.path;
+	if (p == '/api/upload' || p == '/api/raw' || p == '/api/download') conn_deadline = time() + XFER_DEADLINE;
+
+	// Mutating requests must carry a custom header; cross-site browser pages cannot add it
+	// without a CORS preflight, which this server never grants (CSRF protection).
+	if (req.method == 'POST' && req.headers['x-landrop'] != '1') {
+		send_json(sock, 403, { ok: false, error: '缺少 X-Landrop 请求头' });
+		return;
+	}
+
+	if (p == '/favicon.ico' || p == '/' || p == '/index.html' || (p == '/app.js' && req.method == 'GET')) {
+		handle_static(sock, req);
+		return;
+	}
 	if (p == '/api/info' && req.method == 'GET') {
-		let hostname = trim(fs.readfile('/proc/sys/kernel/hostname') || 'OpenWrt');
-		send_json(sock, 200, {
-			ok: true,
-			hostname,
-			share_root: SHARE_ROOT,
-			bind: BIND_IP + ':' + to_str(PORT),
-			disk: get_disk_info(),
-		});
+		handle_info(sock);
 		return;
 	}
-
 	if (p == '/api/list' && req.method == 'GET') {
-		let target = resolve_safe(req.query.path || '');
-		if (!target) {
-			send_json(sock, 400, { ok: false, error: '非法路径' });
-			return;
-		}
-		let dst = fs.stat(target.abs);
-		if (!dst || dst.type != 'directory') {
-			send_json(sock, 404, { ok: false, error: '目录不存在' });
-			return;
-		}
-		let entries = fs.lsdir(target.abs) || [];
-		let items = [];
-		for (let name in entries) {
-			if (name == '.' || name == '..' || substr(name, 0, 9) == '.landrop_') continue;
-			let full = target.abs + '/' + name;
-			let st = fs.lstat(full);
-			if (!st) continue;
-			let is_dir = st.type == 'directory';
-			push(items, {
-				name,
-				path: target.rel ? (target.rel + '/' + name) : name,
-				is_dir,
-				size: is_dir ? 0 : (st.size || 0),
-				mtime: st.mtime || 0,
-				mime: is_dir ? 'directory' : guess_mime(name),
-			});
-		}
-		sort(items, (a, b) => {
-			if (a.is_dir != b.is_dir) return a.is_dir ? -1 : 1;
-			let la = lc(a.name);
-			let lb = lc(b.name);
-			return la < lb ? -1 : (la > lb ? 1 : 0);
-		});
-		send_json(sock, 200, { ok: true, path: target.rel, items, disk: get_disk_info() });
+		handle_list(sock, req);
 		return;
 	}
-
 	if ((p == '/api/raw' || p == '/api/download') && (req.method == 'GET' || req.method == 'HEAD')) {
-		let target = resolve_safe(req.query.path || '');
-		if (!target || !target.rel) {
-			send_json(sock, 400, { ok: false, error: '非法路径' });
-			return;
-		}
-		handle_file_stream(sock, req, target.abs, p == '/api/download', p == '/api/download' && req.query.safe == '1');
+		handle_download(sock, req, p);
 		return;
 	}
-
 	if (p == '/api/upload' && req.method == 'POST') {
 		handle_upload(sock, req);
 		return;
 	}
-
 	if (p == '/api/mkdir' && req.method == 'POST') {
-		let body = parse_json_safe(read_body_string(sock, req, MAX_JSON_BODY) || '');
-		if (!body || !body.name) {
-			send_json(sock, 400, { ok: false, error: '缺少目录名' });
-			return;
-		}
-		let base = resolve_safe(body.path || '');
-		let raw_name = to_str(body.name);
-		let name = trim(replace(raw_name, /[\/\\]/g, ''));
-		if (!base || index(raw_name, chr(0)) >= 0 || !name || name == '.' || name == '..' || substr(name, 0, 9) == '.landrop_') {
-			send_json(sock, 400, { ok: false, error: '非法目录名' });
-			return;
-		}
-		let full = base.abs + '/' + name;
-		if (fs.stat(full)) {
-			send_json(sock, 400, { ok: false, error: '同名文件或目录已存在' });
-			return;
-		}
-		if (!fs.mkdir(full, 0o755)) {
-			send_json(sock, 500, { ok: false, error: '创建目录失败' });
-			return;
-		}
-		send_json(sock, 200, { ok: true, name });
+		handle_mkdir(sock, req);
 		return;
 	}
-
 	if (p == '/api/rename' && req.method == 'POST') {
-		let body = parse_json_safe(read_body_string(sock, req, MAX_JSON_BODY) || '');
-		if (!body || !body.path || !body.new_name) {
-			send_json(sock, 400, { ok: false, error: '参数缺失' });
-			return;
-		}
-		let src = resolve_safe(body.path);
-		let raw_new = to_str(body.new_name);
-		let new_name = trim(replace(raw_new, /[\/\\]/g, ''));
-		if (!src || !src.rel || index(raw_new, chr(0)) >= 0 || !new_name || new_name == '.' || new_name == '..' || substr(new_name, 0, 9) == '.landrop_') {
-			send_json(sock, 400, { ok: false, error: '非法名称或路径' });
-			return;
-		}
-		let slash = rindex(src.abs, '/');
-		let parent = substr(src.abs, 0, slash);
-		let dst = parent + '/' + new_name;
-		if (fs.stat(dst)) {
-			send_json(sock, 400, { ok: false, error: '目标名称已存在' });
-			return;
-		}
-		if (!fs.rename(src.abs, dst)) {
-			send_json(sock, 500, { ok: false, error: '重命名失败' });
-			return;
-		}
-		send_json(sock, 200, { ok: true, new_name });
+		handle_rename(sock, req);
 		return;
 	}
-
 	if (p == '/api/delete' && req.method == 'POST') {
-		let body = parse_json_safe(read_body_string(sock, req, MAX_JSON_BODY) || '');
-		if (!body || !body.path) {
-			send_json(sock, 400, { ok: false, error: '缺少路径' });
-			return;
-		}
-		let target = resolve_safe(body.path);
-		if (!target || !target.rel) {
-			send_json(sock, 400, { ok: false, error: '不能删除根目录' });
-			return;
-		}
-		if (!remove_recursive(target.abs)) {
-			send_json(sock, 500, { ok: false, error: '删除失败' });
-			return;
-		}
-		send_json(sock, 200, { ok: true });
+		handle_delete(sock, req);
 		return;
 	}
-
 	if (p == '/api/clip' && req.method == 'GET') {
-		send_json(sock, 200, { ok: true, items: read_clips() });
+		handle_clip_get(sock);
 		return;
 	}
-
 	if (p == '/api/clip' && req.method == 'POST') {
-		let body = parse_json_safe(read_body_string(sock, req, MAX_JSON_BODY) || '');
-		if (!body) {
-			send_json(sock, 400, { ok: false, error: '无效请求' });
-			return;
-		}
-		if (!clip_lock()) {
-			send_json(sock, 500, { ok: false, error: '快传记录繁忙，请稍后重试' });
-			return;
-		}
-		try {
-			let clips = read_clips();
-			if (body.action == 'delete' && body.id != null) {
-				let next = filter(clips, (c) => c.id != body.id);
-				write_clips(next);
-				clip_unlock();
-				send_json(sock, 200, { ok: true, items: next });
-				return;
-			}
-			if (body.action == 'clear') {
-				write_clips([]);
-				clip_unlock();
-				send_json(sock, 200, { ok: true, items: [] });
-				return;
-			}
-			let text = to_str(body.text || '');
-			if (!trim(text)) {
-				clip_unlock();
-				send_json(sock, 400, { ok: false, error: '内容不能为空' });
-				return;
-			}
-			let item = {
-				id: sprintf('%d_%s', time(), rand_hex(3)),
-				text: substr(text, 0, 65536),
-				ts: time(),
-				sender: req.headers['x-sender'] || '',
-			};
-			unshift(clips, item);
-			if (length(clips) > MAX_CLIPS) clips = slice(clips, 0, MAX_CLIPS);
-			write_clips(clips);
-			clip_unlock();
-			send_json(sock, 200, { ok: true, items: clips });
-			return;
-		} catch (e) {
-			clip_unlock();
-			send_json(sock, 500, { ok: false, error: to_str(e) });
-			return;
-		}
+		handle_clip_post(sock, req);
+		return;
 	}
 
 	send_json(sock, 404, { ok: false, error: 'Not Found' });
