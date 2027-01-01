@@ -3,6 +3,7 @@
 // Run on the router: ucode /path/to/tests/test_runtime_behavior.uc
 import { clamp_int, build_curl_config, curl_escape } from '/usr/lib/campusnet/common.uc';
 import { is_valid_secret } from '/usr/lib/campusnet/vault.uc';
+import { valid_int, validate_global_args, validate_line_metrics } from '/usr/lib/campusnet/validate.uc';
 
 let failed = 0;
 function check(name, cond) {
@@ -21,6 +22,57 @@ check('clamp_default_null', clamp_int(null, 60, 10, 3600) == 60);
 check('clamp_default_empty', clamp_int('', 60, 10, 3600) == 60);
 check('clamp_nan_default', clamp_int('abc', 60, 10, 3600) == 60);
 check('clamp_jitter_zero', clamp_int('0', 12, 0, 120) == 0);
+
+check('valid_int_low_ok', valid_int('10', 10, 3600));
+check('valid_int_high_ok', valid_int('3600', 10, 3600));
+check('valid_int_below', !valid_int('9', 10, 3600));
+check('valid_int_above', !valid_int('3601', 10, 3600));
+check('valid_int_nan', !valid_int('abc', 0, 100));
+
+let ga = {
+	portal_port: '803',
+	logout_port: '801',
+	default_down_mbit: '50',
+	default_up_mbit: '50',
+	check_interval: '60',
+	max_parallel: '4',
+	jitter_max: '12',
+	fail_threshold: '2',
+	max_backoff: '300',
+	auth_protocol: 'portal_xor',
+	macvlan_mode: 'vepa',
+	balance_mode: 'mwan3_native',
+	cake_diffserv: 'diffserv4',
+	cake_rtt: '30ms',
+	portal: '192.168.200.2',
+	self_service_url: 'https://202.202.32.120:8443/Self',
+	base_iface: 'wan',
+	base_device: '',
+};
+check('global_args_ok', validate_global_args(ga) == '');
+check('global_interval_low', validate_global_args({ check_interval: '9' }) == '巡检周期需为 10–3600 之间的整数');
+check('global_interval_high', validate_global_args({ check_interval: '3601' }) == '巡检周期需为 10–3600 之间的整数');
+check('global_interval_nan', validate_global_args({ check_interval: 'abc' }) == '巡检周期需为 10–3600 之间的整数');
+check('global_jitter_zero_ok', validate_global_args({ jitter_max: '0' }) == '');
+check('global_max_parallel_bound', validate_global_args({ max_parallel: '8' }) == '');
+check('global_max_parallel_bad', validate_global_args({ max_parallel: '9' }) == '并发探测线程数需为 1–8 之间的整数');
+check('global_enum_bad', validate_global_args({ auth_protocol: 'foo' }) == '认证协议参数无效');
+check('global_balance_bad', validate_global_args({ balance_mode: 'x' }) == '均衡模式参数无效');
+check('global_portal_bad', validate_global_args({ portal: '999.1.1.1' }) == '认证门户 IP 无效');
+check('global_url_bad', validate_global_args({ self_service_url: 'ftp://x' }) == '自服务系统地址需以 http:// 或 https:// 开头');
+check('global_iface_bad', validate_global_args({ base_iface: 'wan bad' }) == '主 WAN 逻辑接口名无效');
+check('global_device_bad', validate_global_args({ base_device: 'eth 1' }) == '主物理 WAN 设备名无效');
+check('global_numeric_first', validate_global_args({ portal: 'bad', check_interval: '1' }) == '巡检周期需为 10–3600 之间的整数');
+check('global_enum_before_addr', validate_global_args({ portal: 'bad', balance_mode: 'x' }) == '均衡模式参数无效');
+
+check('line_metrics_ok', validate_line_metrics({ weight: '100', down_mbit: '0', up_mbit: '10000' }) == '');
+check('line_metrics_empty_ok', validate_line_metrics({}) == '');
+check('line_weight_low', validate_line_metrics({ weight: '0' }) == 'MWAN3 权重需为 1–100 之间的整数');
+check('line_weight_high', validate_line_metrics({ weight: '101' }) == 'MWAN3 权重需为 1–100 之间的整数');
+check('line_weight_nan', validate_line_metrics({ weight: 'abc' }) == 'MWAN3 权重需为 1–100 之间的整数');
+check('line_down_high', validate_line_metrics({ down_mbit: '10001' }) == '下行 CAKE 带宽需为 0–10000 之间的整数（0 表示跟随全局默认）');
+check('line_up_high', validate_line_metrics({ up_mbit: '10001' }) == '上行 CAKE 带宽需为 0–10000 之间的整数（0 表示跟随全局默认）');
+check('line_metrics_order', validate_line_metrics({ weight: '0', down_mbit: '10001' }) == 'MWAN3 权重需为 1–100 之间的整数');
 
 check('secret_ok', is_valid_secret('abc123'));
 check('secret_space_ok', is_valid_secret('a b'));

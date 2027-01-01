@@ -105,6 +105,7 @@ campusnet-ax6000/
     └── usr/
         ├── lib/campusnet/
         │   ├── common.uc            # 公共工具、编码、原子锁、UCI/ubus、冲突校验
+        │   ├── validate.uc          # 纯参数校验：全局/线路数值范围、枚举与地址校验（rpcd 共用）
         │   ├── vault.uc             # 只写不读加密凭据库 & 服务端安全复制
         │   ├── portal.uc            # Dr.COM 多协议客户端 & FWMARK=0x3f00 外网探测
         │   ├── selfservice.uc       # 重邮自服务在线查询 & 精准踢旧客户端

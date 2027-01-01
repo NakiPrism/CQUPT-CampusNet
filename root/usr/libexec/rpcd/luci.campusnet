@@ -11,6 +11,7 @@ import {
 	is_safe_iface, is_safe_dev, is_valid_ipv4, is_valid_mac, try_lock, release_lock,
 	atomic_write, exec_cmd, shell_quote, read_logs, log_msg, rand_int, delete_portal_rule
 } from '/usr/lib/campusnet/common.uc';
+import { validate_global_args, validate_line_metrics } from '/usr/lib/campusnet/validate.uc';
 import { set_secret, get_secret, has_secret, delete_secret, copy_secret, is_valid_secret } from '/usr/lib/campusnet/vault.uc';
 import { check_status, login, logout } from '/usr/lib/campusnet/portal.uc';
 import { query_online_sessions, kick_conflicting_sessions } from '/usr/lib/campusnet/selfservice.uc';
@@ -64,12 +65,6 @@ function daemon_pid() {
 function notify_daemon(sig) {
 	let pid = daemon_pid();
 	if (pid) exec_cmd(`kill -${sig} ${pid}`);
-}
-
-// NaN-safe integer range check (ucode int() returns NaN for non-numeric input).
-function valid_int(v, lo, hi) {
-	let n = int(v);
-	return n == n && n >= lo && n <= hi;
 }
 
 // Best-effort rollback after add_virtual_line() succeeded but persisting the
@@ -442,89 +437,36 @@ if (method == 'status' || method == 'lines') {
 	notify_daemon('HUP');
 	reply({ ok: true, imported, count: length(imported) });
 } else if (method == 'save_global') {
-	// Validate numeric options before persisting anything: an out-of-range value
+	// Validate all options before persisting anything: an out-of-range value
 	// such as a negative check_interval would make daemon.uc run full cycles every tick.
-	let ranges = [
-		[ 'portal_port', 1, 65535, '门户端口' ],
-		[ 'logout_port', 1, 65535, '注销端口' ],
-		[ 'default_down_mbit', 1, 10000, '默认下行带宽' ],
-		[ 'default_up_mbit', 1, 10000, '默认上行带宽' ],
-		[ 'check_interval', 10, 3600, '巡检周期' ],
-		[ 'max_parallel', 1, 8, '并发探测线程数' ],
-		[ 'jitter_max', 0, 120, '错峰抖动上限' ],
-		[ 'fail_threshold', 1, 10, '掉线确认阈值' ],
-		[ 'max_backoff', 15, 3600, '最大退避时间' ],
-	];
-	for (let r in ranges) {
-		let v = args[r[0]];
-		if (v != null) {
-			if (!valid_int(v, r[1], r[2])) {
-				reply({ ok: false, error: sprintf('%s需为 %d–%d 之间的整数', r[3], r[1], r[2]) });
-				exit(0);
-			}
-		}
-	}
-	// Reject invalid enum / address / device values instead of silently skipping them.
-	let enums = [
-		[ 'auth_protocol', [ 'portal_xor', 'acsetting_post', 'portal_plain' ], '认证协议' ],
-		[ 'macvlan_mode', [ 'vepa', 'private', 'bridge' ], 'MACVLAN 模式' ],
-		[ 'balance_mode', [ 'weighted_rr', 'mwan3_native' ], '均衡模式' ],
-		[ 'cake_diffserv', [ 'diffserv4', 'besteffort', 'diffserv3' ], 'CAKE 优先级调度模式' ],
-		[ 'cake_rtt', [ '30ms', '50ms', '100ms' ], 'CAKE 目标 RTT' ],
-	];
-	for (let e in enums) {
-		let v = args[e[0]];
-		if (v != null && index(e[1], v) < 0) {
-			reply({ ok: false, error: e[2] + '参数无效' });
-			exit(0);
-		}
-	}
-	if (args.portal != null && !is_valid_ipv4(args.portal)) {
-		reply({ ok: false, error: '认证门户 IP 无效' });
-		exit(0);
-	}
-	if (args.self_service_url != null && !match(trim(to_str(args.self_service_url)), /^https?:\/\//)) {
-		reply({ ok: false, error: '自服务系统地址需以 http:// 或 https:// 开头' });
-		exit(0);
-	}
-	if (args.base_iface != null && !is_safe_iface(args.base_iface)) {
-		reply({ ok: false, error: '主 WAN 逻辑接口名无效' });
-		exit(0);
-	}
-	if (args.base_device != null && trim(to_str(args.base_device)) != '' && !is_safe_dev(trim(to_str(args.base_device)))) {
-		reply({ ok: false, error: '主物理 WAN 设备名无效' });
+	let arg_err = validate_global_args(args);
+	if (arg_err) {
+		reply({ ok: false, error: arg_err });
 		exit(0);
 	}
 	let ctx = cursor();
-	if (args.portal != null && is_valid_ipv4(args.portal)) ctx.set('campusnet', 'main', 'portal', args.portal);
+	if (args.portal != null) ctx.set('campusnet', 'main', 'portal', args.portal);
 	if (args.portal_port != null) ctx.set('campusnet', 'main', 'portal_port', to_str(int(args.portal_port)));
 	if (args.logout_port != null) ctx.set('campusnet', 'main', 'logout_port', to_str(int(args.logout_port)));
-	if (args.self_service_url != null && match(trim(args.self_service_url), /^https?:\/\//))
-		ctx.set('campusnet', 'main', 'self_service_url', trim(args.self_service_url));
+	if (args.self_service_url != null) ctx.set('campusnet', 'main', 'self_service_url', trim(args.self_service_url));
 	if (args.auto_kick_conflict != null) ctx.set('campusnet', 'main', 'auto_kick_conflict', args.auto_kick_conflict ? '1' : '0');
-	if (args.auth_protocol != null && index([ 'portal_xor', 'acsetting_post', 'portal_plain' ], args.auth_protocol) >= 0)
-		ctx.set('campusnet', 'main', 'auth_protocol', args.auth_protocol);
+	if (args.auth_protocol != null) ctx.set('campusnet', 'main', 'auth_protocol', args.auth_protocol);
 	if (args.program_index != null) ctx.set('campusnet', 'main', 'program_index', trim(args.program_index));
 	if (args.page_index != null) ctx.set('campusnet', 'main', 'page_index', trim(args.page_index));
-	if (args.base_iface != null && is_safe_iface(args.base_iface)) ctx.set('campusnet', 'main', 'base_iface', args.base_iface);
+	if (args.base_iface != null) ctx.set('campusnet', 'main', 'base_iface', args.base_iface);
 	if (args.base_device != null) ctx.set('campusnet', 'main', 'base_device', trim(to_str(args.base_device)));
-	if (args.macvlan_mode != null && index([ 'vepa', 'private', 'bridge' ], args.macvlan_mode) >= 0)
-		ctx.set('campusnet', 'main', 'macvlan_mode', args.macvlan_mode);
+	if (args.macvlan_mode != null) ctx.set('campusnet', 'main', 'macvlan_mode', args.macvlan_mode);
 	if (args.enabled != null) ctx.set('campusnet', 'main', 'enabled', args.enabled ? '1' : '0');
 	if (args.traffic_enabled != null) ctx.set('campusnet', 'main', 'traffic_enabled', args.traffic_enabled ? '1' : '0');
-	if (args.balance_mode != null && index([ 'weighted_rr', 'mwan3_native' ], args.balance_mode) >= 0)
-		ctx.set('campusnet', 'main', 'balance_mode', args.balance_mode);
+	if (args.balance_mode != null) ctx.set('campusnet', 'main', 'balance_mode', args.balance_mode);
 	if (args.cake_enabled != null) ctx.set('campusnet', 'main', 'cake_enabled', args.cake_enabled ? '1' : '0');
-	if (args.cake_diffserv != null && index([ 'diffserv4', 'besteffort', 'diffserv3' ], args.cake_diffserv) >= 0)
-		ctx.set('campusnet', 'main', 'cake_diffserv', args.cake_diffserv);
-	if (args.cake_rtt != null && index([ '30ms', '50ms', '100ms' ], args.cake_rtt) >= 0)
-		ctx.set('campusnet', 'main', 'cake_rtt', args.cake_rtt);
+	if (args.cake_diffserv != null) ctx.set('campusnet', 'main', 'cake_diffserv', args.cake_diffserv);
+	if (args.cake_rtt != null) ctx.set('campusnet', 'main', 'cake_rtt', args.cake_rtt);
 	if (args.ipv6_multiwan != null) ctx.set('campusnet', 'main', 'ipv6_multiwan', args.ipv6_multiwan ? '1' : '0');
 	if (args.default_down_mbit != null) ctx.set('campusnet', 'main', 'default_down_mbit', to_str(int(args.default_down_mbit)));
 	if (args.default_up_mbit != null) ctx.set('campusnet', 'main', 'default_up_mbit', to_str(int(args.default_up_mbit)));
 	if (args.check_interval != null) ctx.set('campusnet', 'main', 'check_interval', to_str(int(args.check_interval)));
-	if (args.max_parallel != null && int(args.max_parallel) >= 1 && int(args.max_parallel) <= 8)
-		ctx.set('campusnet', 'main', 'max_parallel', to_str(int(args.max_parallel)));
+	if (args.max_parallel != null) ctx.set('campusnet', 'main', 'max_parallel', to_str(int(args.max_parallel)));
 	if (args.auto_dhcp_recover != null) ctx.set('campusnet', 'main', 'auto_dhcp_recover', args.auto_dhcp_recover ? '1' : '0');
 	if (args.jitter_max != null) ctx.set('campusnet', 'main', 'jitter_max', to_str(int(args.jitter_max)));
 	if (args.fail_threshold != null) ctx.set('campusnet', 'main', 'fail_threshold', to_str(int(args.fail_threshold)));
@@ -563,16 +505,9 @@ if (method == 'status' || method == 'lines') {
 		reply({ ok: false, error: sprintf('重复占用冲突: 账号 %s 的「%s」名额已被线路 %s 占用（学校限制每人 1 手机 + 1 电脑）', full_account(next_acc, next_isp), label, conflict.iface) });
 		exit(0);
 	}
-	if (args.weight != null && !valid_int(args.weight, 1, 100)) {
-		reply({ ok: false, error: 'MWAN3 权重需为 1–100 之间的整数' });
-		exit(0);
-	}
-	if (args.down_mbit != null && !valid_int(args.down_mbit, 0, 10000)) {
-		reply({ ok: false, error: '下行 CAKE 带宽需为 0–10000 之间的整数（0 表示跟随全局默认）' });
-		exit(0);
-	}
-	if (args.up_mbit != null && !valid_int(args.up_mbit, 0, 10000)) {
-		reply({ ok: false, error: '上行 CAKE 带宽需为 0–10000 之间的整数（0 表示跟随全局默认）' });
+	let metric_err = validate_line_metrics(args);
+	if (metric_err) {
+		reply({ ok: false, error: metric_err });
 		exit(0);
 	}
 	// A provided `mac` means "change it": empty / malformed / unsupported must be
@@ -645,16 +580,9 @@ if (method == 'status' || method == 'lines') {
 		reply({ ok: false, error: 'MAC 地址格式无效' });
 		exit(0);
 	}
-	if (args.weight != null && !valid_int(args.weight, 1, 100)) {
-		reply({ ok: false, error: 'MWAN3 权重需为 1–100 之间的整数' });
-		exit(0);
-	}
-	if (args.down_mbit != null && !valid_int(args.down_mbit, 0, 10000)) {
-		reply({ ok: false, error: '下行 CAKE 带宽需为 0–10000 之间的整数（0 表示跟随全局默认）' });
-		exit(0);
-	}
-	if (args.up_mbit != null && !valid_int(args.up_mbit, 0, 10000)) {
-		reply({ ok: false, error: '上行 CAKE 带宽需为 0–10000 之间的整数（0 表示跟随全局默认）' });
+	let metric_err = validate_line_metrics(args);
+	if (metric_err) {
+		reply({ ok: false, error: metric_err });
 		exit(0);
 	}
 	let lk = try_lock('topology');

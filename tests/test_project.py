@@ -47,6 +47,8 @@ def test_no_legacy_dependencies():
 
 def test_ucode_imports_and_no_js_apis():
     rpcd = (ROOT / 'root/usr/libexec/rpcd/luci.campusnet').read_text(encoding='utf-8')
+    assert "from '/usr/lib/campusnet/validate.uc'" in rpcd
+    assert 'validate_global_args' in rpcd and 'validate_line_metrics' in rpcd
     assert re.search(r"import\s*\{[^}]*\bget_secret\b[^}]*\bcopy_secret\b[^}]*\}\s*from\s*'/usr/lib/campusnet/vault\.uc'", rpcd)
     assert re.search(r"import\s*\{[^}]*\bquery_online_sessions\b[^}]*\bkick_conflicting_sessions\b[^}]*\}\s*from\s*'/usr/lib/campusnet/selfservice\.uc'", rpcd)
     assert 'find_slot_conflict' in rpcd
@@ -61,7 +63,7 @@ def test_ucode_imports_and_no_js_apis():
         for bad in (r'\bstring\(', r'\bnew RegExp', r'\bMath\.', r'\bgetpid\(', r'\\s', r'\bthrow\s', r'\}\s*finally\s*\{', r'^export\s+function\b'):
             assert not re.search(bad, txt, re.M), f'{p.name} matched forbidden pattern {bad}'
 
-    for lib in ('common.uc', 'vault.uc', 'portal.uc', 'selfservice.uc', 'network.uc', 'traffic.uc'):
+    for lib in ('common.uc', 'validate.uc', 'vault.uc', 'portal.uc', 'selfservice.uc', 'network.uc', 'traffic.uc'):
         txt = (ROOT / 'root/usr/lib/campusnet' / lib).read_text(encoding='utf-8')
         assert re.search(r'\bexport\s*\{[^}]+\};', txt), f'{lib} missing trailing export block'
 
@@ -221,6 +223,7 @@ def test_apk_package_structure():
             'lib/apk/packages/luci-app-campusnet-ax6000.conffiles',
             'lib/apk/packages/luci-app-campusnet-ax6000.conffiles_static',
             'usr/lib/campusnet/common.uc',
+            'usr/lib/campusnet/validate.uc',
             'usr/lib/campusnet/vault.uc',
             'usr/lib/campusnet/daemon.uc',
             'usr/lib/campusnet/worker.uc',
@@ -507,12 +510,14 @@ def test_v308_input_and_rule_verification():
     assert "exec_cmd('ip -4 rule del pref 951');" not in pc
 
     rpcd = (ROOT / 'root/usr/libexec/rpcd/luci.campusnet').read_text(encoding='utf-8')
+    validate = (ROOT / 'root/usr/lib/campusnet/validate.uc').read_text(encoding='utf-8')
     assert 'delete_portal_rule' in rpcd and 'line_mac_supported' in rpcd
-    assert "'check_interval', 10, 3600, '巡检周期'" in rpcd
-    assert "'max_backoff', 15, 3600, '最大退避时间'" in rpcd
-    assert "'max_parallel', 1, 8, '并发探测线程数'" in rpcd
-    assert 'if (!valid_int(v, r[1], r[2])) {' in rpcd
-    assert '需为 %d–%d 之间的整数' in rpcd
+    assert "'check_interval', 10, 3600, '巡检周期'" in validate
+    assert "'max_backoff', 15, 3600, '最大退避时间'" in validate
+    assert "'max_parallel', 1, 8, '并发探测线程数'" in validate
+    assert 'if (!valid_int(v, r[1], r[2])) {' in validate
+    assert '需为 %d–%d 之间的整数' in validate
+    assert 'let arg_err = validate_global_args(args);' in rpcd
     assert 'if (!line_mac_supported(iface)) {' in rpcd
     assert '该线路使用物理接口，不支持通过本插件修改 MAC' in rpcd
     assert 'if (!set_line_mac(iface, new_mac)) {' in rpcd
@@ -615,12 +620,16 @@ def test_v310_log_lock_helper_lifecycle_and_shared_curl():
     assert "match(cmd, /daemon\\.uc/)" not in rpcd
     assert "match(cmd, /portal_cleanup\\.uc/)" not in rpcd
     assert 'return !!daemon_pid();' in rpcd
-    assert "function valid_int(v, lo, hi) {" in rpcd
+    validate = (ROOT / 'root/usr/lib/campusnet/validate.uc').read_text(encoding='utf-8')
+    assert "function valid_int(v, lo, hi) {" in validate
+    assert 'let n = int(v);' in validate and 'return n == n && n >= lo && n <= hi;' in validate
     # enum / address / device / per-line numeric validation
-    assert "reply({ ok: false, error: '认证门户 IP 无效' });" in rpcd
-    assert "reply({ ok: false, error: '主物理 WAN 设备名无效' });" in rpcd
-    assert "reply({ ok: false, error: '主 WAN 逻辑接口名无效' });" in rpcd
-    assert "reply({ ok: false, error: 'MWAN3 权重需为 1–100 之间的整数' });" in rpcd
+    assert "return '认证门户 IP 无效';" in validate
+    assert "return '主物理 WAN 设备名无效';" in validate
+    assert "return '主 WAN 逻辑接口名无效';" in validate
+    assert "return 'MWAN3 权重需为 1–100 之间的整数';" in validate
+    assert 'reply({ ok: false, error: arg_err });' in rpcd
+    assert 'reply({ ok: false, error: metric_err });' in rpcd
     assert "reply({ ok: false, error: 'MAC 地址不能为空（如需更换请填写新的 MAC 地址）' });" in rpcd
     assert 'let mac_arg = args.mac != null ? trim(to_str(args.mac)) : null;' in rpcd
     assert 'add_virtual_line(cfg.globals, { weight: args.weight || 1, mac: mac_arg })' in rpcd
