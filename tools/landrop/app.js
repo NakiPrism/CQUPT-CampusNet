@@ -119,7 +119,7 @@ function renderList() {
     const previewable = !it.is_dir && isPreviewable(it.mime);
     const action = it.is_dir ? 'open' : (previewable ? 'preview' : '');
     const href = it.is_dir || previewable ? '#' : `/api/download?path=${encodeURIComponent(it.path)}`;
-    const dl = it.is_dir ? '' : `<a class="btn" href="/api/download?path=${encodeURIComponent(it.path)}">下载</a>`;
+    const dl = it.is_dir ? '' : `<a class="btn btn-soft" href="/api/download?path=${encodeURIComponent(it.path)}">下载</a>`;
     const safeDl = !it.is_dir && isRiskyDownload(it.name)
       ? `<a class="btn" href="/api/download?path=${encodeURIComponent(it.path)}&safe=1" title="以 .bin 后缀下载，避开手机浏览器对 APK/EXE 等 HTTP 下载的拦截；下载后在文件管理里改回原扩展名">手机安全下载</a>`
       : '';
@@ -129,8 +129,8 @@ function renderList() {
       <td class="col-time">${fmtTime(it.mtime)}</td>
       <td><div class="row-ops">
         ${dl}${safeDl}
-        <button class="btn" data-action="rename" data-path="${attrPath}" data-name="${attrName}">重命名</button>
-        <button class="btn btn-danger" data-action="delete" data-path="${attrPath}" data-name="${attrName}">删除</button>
+        <button type="button" class="btn" data-action="rename" data-path="${attrPath}" data-name="${attrName}">重命名</button>
+        <button type="button" class="btn btn-danger" data-action="delete" data-path="${attrPath}" data-name="${attrName}">删除</button>
       </div></td>
     </tr>`;
   }).join('');
