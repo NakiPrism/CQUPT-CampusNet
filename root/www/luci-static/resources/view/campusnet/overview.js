@@ -204,10 +204,11 @@ function openPortalModal(iface) {
 // not re-rendered still acts on the latest line state.
 function lineButtons(row) {
 	var cur = function () { return row.data; };
+	var isOnline = row.data.auth_status === 'online';
 	var btns = [];
 
 	btns.push(E('button', {
-		class: 'btn cbi-button cbi-button-apply',
+		class: isOnline ? 'btn cbi-button' : 'btn cbi-button cbi-button-apply',
 		click: function (ev) {
 			var d = cur();
 			cn.run(ev.currentTarget, api.login(d.iface), {
@@ -218,7 +219,7 @@ function lineButtons(row) {
 	}, '认证'));
 
 	btns.push(E('button', {
-		class: 'btn cbi-button cbi-button-action',
+		class: isOnline ? 'btn cbi-button' : 'btn cbi-button cbi-button-action',
 		title: '先通过自服务踢出同终端类型的旧设备，再立刻重新认证本线',
 		click: function (ev) {
 			var btn = ev.currentTarget;
@@ -306,8 +307,9 @@ var LINE_CELLS = [
 			if (l.owner) nodes.push(E('strong', { class: 'cn-owner' }, l.owner));
 			nodes.push(E('span', {}, l.account_full || '未配置账号'));
 			if (l.online_uid) {
+				var sameUid = !l.mismatch && l.online_uid === l.account_full;
 				nodes.push(E('div', { class: 'cn-uid ' + (l.mismatch ? 'cn-uid-bad' : 'cn-uid-ok') },
-					'实测在线: ' + l.online_uid + (l.mismatch ? ' ⚠与配置不符' : '')));
+					sameUid ? '✓ 实测一致' : ('实测在线: ' + l.online_uid + (l.mismatch ? ' ⚠与配置不符' : ''))));
 			}
 			return nodes;
 		}
@@ -349,13 +351,15 @@ var LINE_CELLS = [
 		}
 	},
 	{
-		key: function (l) { return [l.iface, l.auto_reauth ? 1 : 0, l.enabled ? 1 : 0, l.terminal].join('|'); },
+		key: function (l) { return [l.iface, l.auto_reauth ? 1 : 0, l.enabled ? 1 : 0, l.terminal, l.auth_status === 'online' ? 1 : 0].join('|'); },
 		render: function (l, row) { return E('div', { class: 'cn-actions' }, lineButtons(row)); }
 	}
 ];
 
+var LINE_TD_CLASSES = ['td', 'td cn-num', 'td', 'td', 'td', 'td cn-num', 'td cn-num', 'td'];
+
 function newLineRow(iface) {
-	var tds = LINE_CELLS.map(function () { return E('td', { class: 'td' }); });
+	var tds = LINE_CELLS.map(function (_, i) { return E('td', { class: LINE_TD_CLASSES[i] || 'td' }); });
 	return { iface: iface, tr: E('tr', { class: 'tr' }, tds), tds: tds, sigs: [], data: null };
 }
 
@@ -429,7 +433,7 @@ return view.extend({
 		};
 
 		refs.accSection.appendChild(E('h3', {}, '账号终端额度总览（每人限 1 台电脑 + 1 台手机 · 支持一键配对 & 自服务实查）'));
-		refs.accSection.appendChild(E('div', { class: 'cn-table-wrap' }, E('table', { class: 'table' }, [
+		refs.accSection.appendChild(E('div', { class: 'cn-table-wrap' }, E('table', { class: 'table cn-table' }, [
 			E('tr', { class: 'tr table-titles' }, [
 				E('th', { class: 'th', scope: 'col' }, '归属人'),
 				E('th', { class: 'th', scope: 'col' }, '校园网账号'),
@@ -455,25 +459,28 @@ return view.extend({
 				E('div', { class: 'cn-card-label' }, '流控 / 并行守护'),
 				refs.traffic
 			]),
-			E('div', { class: 'cbi-section cn-card cn-inline' }, [
-				E('button', {
-					class: 'btn cbi-button cbi-button-action',
-					click: function (ev) {
-						cn.run(ev.currentTarget, api.loginAll(), { ok: '已触发全线并行检查与认证', fail: '触发失败' }).then(refreshIfOk);
-					}
-				}, '全线重检'),
-				E('button', {
-					class: 'btn cbi-button',
-					click: function (ev) {
-						cn.run(ev.currentTarget, api.trafficSync(), { ok: '已同步 nftables / CAKE 规则', fail: '同步失败' }).then(refreshIfOk);
-					}
-				}, '同步流控')
+			E('div', { class: 'cbi-section cn-card cn-card-actions' }, [
+				E('div', { class: 'cn-card-label' }, '快捷操作 · 10s 自动刷新'),
+				E('div', { class: 'cn-inline' }, [
+					E('button', {
+						class: 'btn cbi-button cbi-button-action',
+						click: function (ev) {
+							cn.run(ev.currentTarget, api.loginAll(), { ok: '已触发全线并行检查与认证', fail: '触发失败' }).then(refreshIfOk);
+						}
+					}, '全线重检'),
+					E('button', {
+						class: 'btn cbi-button',
+						click: function (ev) {
+							cn.run(ev.currentTarget, api.trafficSync(), { ok: '已同步 nftables / CAKE 规则', fail: '同步失败' }).then(refreshIfOk);
+						}
+					}, '同步流控')
+				])
 			])
 		]));
 		container.appendChild(refs.accSection);
 		container.appendChild(E('div', { class: 'cbi-section' }, [
 			E('h3', {}, '线路实时明细（谁在登录 · 手机/电脑 · 延迟与速率）'),
-			E('div', { class: 'cn-table-wrap' }, E('table', { class: 'table' }, [
+			E('div', { class: 'cn-table-wrap' }, E('table', { class: 'table cn-table' }, [
 				E('tr', { class: 'tr table-titles' }, [
 					E('th', { class: 'th', scope: 'col' }, '接口 / 时长'),
 					E('th', { class: 'th', scope: 'col' }, 'IPv4 / RTT'),
