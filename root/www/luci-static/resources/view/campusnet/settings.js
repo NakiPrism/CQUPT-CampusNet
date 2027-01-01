@@ -37,8 +37,8 @@ function diagTable(items) {
 	if (!items.length) return E('p', '诊断未返回结果。');
 	var okCount = items.filter(function (it) { return it.ok; }).length;
 	return E('div', {}, [
-		E('p', { class: 'cn-muted' }, '通过 ' + okCount + ' / ' + items.length + ' 项'),
-		E('div', { class: 'cn-table-wrap' }, E('table', { class: 'table' }, [
+		E('p', { class: (okCount === items.length ? 'cn-uid cn-uid-ok' : 'cn-warn-text') + ' cn-num' }, '通过 ' + okCount + ' / ' + items.length + ' 项'),
+		E('div', { class: 'cn-table-wrap' }, E('table', { class: 'table cn-table cn-table-left' }, [
 			E('tr', { class: 'tr table-titles' }, [
 				E('th', { class: 'th', scope: 'col' }, '检查项'),
 				E('th', { class: 'th', scope: 'col' }, '状态'),
@@ -168,7 +168,7 @@ return view.extend({
 		};
 		var saved = snapshot();
 		var dirty = false;
-		var dirtyNote = E('span', { class: 'cn-warn-text' }, '');
+		var dirtyNote = E('span', { class: 'cn-warn-text cn-dirty' }, '');
 		var markDirty = function () {
 			var now = snapshot() !== saved;
 			if (now === dirty) return;
@@ -188,12 +188,12 @@ return view.extend({
 		});
 
 		// ---------- diagnostics ----------
-		var diagBox = E('div', { style: 'margin-top:10px' });
+		var diagBox = E('div', { class: 'cn-diag-box' });
 
 		// ---------- logs ----------
 		var logState = { all: logs, level: 'all' };
 		var logPre = E('pre', { class: 'cn-pre' });
-		var logCount = E('span', { class: 'cn-muted' }, '');
+		var logCount = E('span', { class: 'cn-muted cn-num' }, '');
 		var renderLogs = function () {
 			var rows = logState.level === 'warn'
 				? logState.all.filter(function (l) { return /\[(WARN|ERROR)\]/.test(l); })
@@ -243,7 +243,7 @@ return view.extend({
 				cn.field('多线随机错峰抖动上限 (秒)', jitter, '0–120，0 表示关闭错峰', errs.jitter),
 				cn.field('掉线确认阈值 (次)', failTh, '1–10', errs.failTh),
 				cn.field('最大指数退避 (秒)', backoff, '15–3600', errs.backoff),
-				E('div', { class: 'cn-inline', style: 'margin:12px 0' }, [
+				E('div', { class: 'cn-inline cn-section-bar' }, [
 					E('button', {
 						class: 'btn cbi-button-save',
 						click: function (ev) {
@@ -290,7 +290,7 @@ return view.extend({
 								if (!cn.isOk(r)) return;
 								var txt = JSON.stringify(r.bundle || {}, null, 2);
 								ui.showModal('脱敏诊断报告（不含任何账号/密码/真实IP）', [
-									E('pre', { class: 'cn-pre', style: 'max-height:360px' }, txt),
+									E('pre', { class: 'cn-pre cn-pre-lg' }, txt),
 									E('div', { class: 'right' }, [
 										E('button', {
 											class: 'btn cbi-button-action',
@@ -314,7 +314,7 @@ return view.extend({
 			]),
 			E('div', { class: 'cbi-section' }, [
 				E('h3', {}, '最近日志'),
-				E('div', { class: 'cn-inline', style: 'margin-bottom:8px' }, [
+				E('div', { class: 'cn-inline cn-log-bar' }, [
 					levelSel,
 					E('button', {
 						class: 'btn cbi-button',

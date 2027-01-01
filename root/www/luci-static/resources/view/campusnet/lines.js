@@ -135,7 +135,10 @@ return view.extend({
 			cn.field('上行 CAKE (Mbps)', up, '0–10000，0 表示跟随全局默认', errs.up),
 			isNew ? E('span') : E('div', { class: 'cbi-value' }, [
 				E('label', { class: 'cbi-value-title' }, '启用认证 / 自动重连'),
-				E('div', { class: 'cbi-value-field' }, [enabled, ' 启用  ', auto, ' 自动重连'])
+				E('div', { class: 'cbi-value-field' }, E('div', { class: 'cn-check-group' }, [
+					E('label', { class: 'cn-check-label' }, [enabled, '启用']),
+					E('label', { class: 'cn-check-label' }, [auto, '自动重连'])
+				]))
 			]),
 			E('div', { class: 'right' }, [
 				E('button', { class: 'btn', click: ui.hideModal }, '取消'),
@@ -184,15 +187,15 @@ return view.extend({
 			return E('tr', { class: 'tr' }, [
 				E('td', { class: 'td' }, [
 					E('strong', {}, l.iface + (isMain ? ' (主口)' : '')),
-					E('div', { class: 'cn-muted' }, (l.dev || '自动') + (l.mac ? ' · ' + l.mac : ''))
+					E('div', { class: 'cn-muted cn-num' }, (l.dev || '自动') + (l.mac ? ' · ' + l.mac : ''))
 				]),
 				E('td', { class: 'td' }, E('strong', {}, l.owner || '未备注')),
 				E('td', { class: 'td' }, [
 					l.account_full || '未设置',
-					E('div', { class: 'cn-muted' }, l.has_password ? '密码已加密保存' : '尚未设置密码')
+					E('div', { class: l.has_password ? 'cn-uid cn-uid-ok' : 'cn-warn-text' }, l.has_password ? '✓ 密码已加密保存' : '尚未设置密码')
 				]),
 				E('td', { class: 'td' }, termPill),
-				E('td', { class: 'td' }, 'w' + l.weight + ' · ' + l.down_mbit + '/' + l.up_mbit + 'M'),
+				E('td', { class: 'td cn-num' }, 'w' + l.weight + ' · ' + l.down_mbit + '/' + l.up_mbit + 'M'),
 				E('td', { class: 'td' }, E('div', { class: 'cn-actions' }, [
 					E('button', { class: 'btn cbi-button-edit', click: function () { self.openLineModal(l, false); } }, '编辑'),
 					isMain ? E('span') : E('button', {
@@ -253,7 +256,7 @@ return view.extend({
 				}, '一键导入已有 MWAN3 线路')
 			]),
 			E('div', { class: 'cbi-section' }, [
-				E('div', { class: 'cn-table-wrap' }, E('table', { class: 'table' }, [
+				E('div', { class: 'cn-table-wrap' }, E('table', { class: 'table cn-table' }, [
 					E('tr', { class: 'tr table-titles' }, [
 						E('th', { class: 'th', scope: 'col' }, '接口 / 设备 / MAC'),
 						E('th', { class: 'th', scope: 'col' }, '归属人'),
