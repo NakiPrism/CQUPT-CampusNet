@@ -1,11 +1,11 @@
-"""Offline verification suite for campusnet-ax6000 v3.0.15."""
+"""Offline verification suite for campusnet-ax6000 v3.0.16."""
 import base64, hashlib, io, json, re, shutil, subprocess, tarfile, zlib
 from pathlib import Path
 from unittest import SkipTest
 
 ROOT = Path(__file__).resolve().parents[1]
-EXPECTED_VERSION = '3.0.15'
-EXPECTED_PKGVER = '3.0.15-r1'
+EXPECTED_VERSION = '3.0.16'
+EXPECTED_PKGVER = '3.0.16-r1'
 
 
 def xor_hex(s, key=0x29):
