@@ -1,11 +1,11 @@
-"""Offline verification suite for campusnet-ax6000 v3.0.20."""
+"""Offline verification suite for campusnet-ax6000 v3.0.21."""
 import base64, hashlib, io, json, re, shutil, subprocess, tarfile, zlib
 from pathlib import Path
 from unittest import SkipTest
 
 ROOT = Path(__file__).resolve().parents[1]
-EXPECTED_VERSION = '3.0.20'
-EXPECTED_PKGVER = '3.0.20-r1'
+EXPECTED_VERSION = '3.0.21'
+EXPECTED_PKGVER = '3.0.21-r1'
 
 
 def xor_hex(s, key=0x29):
@@ -373,6 +373,9 @@ def test_landrop_package_sync_and_hardening():
     assert 'function isRiskyDownload(name)' in js
     assert '手机安全下载' in html
     assert '&safe=1' in js
+    # Lightweight auto-refresh (avoids long-lived SSE pinning the 4 blocking workers)
+    for token in ('POLL_INTERVAL_MS', 'listSig', 'clipSig', 'visibilitychange', 'document.hidden', 'nextPollDelay'):
+        assert token in js, token
 
     init = pkg_init.read_text(encoding='utf-8')
     assert 'WORKERS=4' in init and 'procd_open_instance "worker$i"' in init

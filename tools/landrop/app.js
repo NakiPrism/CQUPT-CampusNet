@@ -1,6 +1,31 @@
 let currentPath = '';
 let currentItems = [];
+let activeTab = 'files';
+let lastListSig = '';
+let lastDiskSig = '';
+let lastClipSig = '';
+let pollInFlight = false;
+let pollFailCount = 0;
+let pollTimer = null;
+let activeUploads = 0;
+const POLL_INTERVAL_MS = 3000;
+const POLL_MAX_BACKOFF_MS = 30000;
 const POST_HEADERS = {'Content-Type': 'application/json', 'X-Landrop': '1'};
+
+function listSig(path, items) {
+  return JSON.stringify([
+    path || '',
+    (items || []).map(it => [it.name || '', it.is_dir ? 1 : 0, it.size || 0, it.mtime || 0])
+  ]);
+}
+
+function diskSig(disk) {
+  return disk ? JSON.stringify([disk.total_bytes || 0, disk.free_bytes || 0, disk.use_pct || '']) : '';
+}
+
+function clipSig(items) {
+  return JSON.stringify((items || []).map(c => [String(c.id), c.ts || 0, c.text || '']));
+}
 
 function toast(msg) {
   const el = document.getElementById('toast');
@@ -53,6 +78,7 @@ async function requestJson(url, opts, fallback) {
 }
 
 function switchTab(t) {
+  activeTab = t;
   document.getElementById('tabFiles').classList.toggle('active', t === 'files');
   document.getElementById('tabClip').classList.toggle('active', t === 'clip');
   document.getElementById('tabFiles').setAttribute('aria-selected', t === 'files' ? 'true' : 'false');
@@ -62,6 +88,7 @@ function switchTab(t) {
   document.getElementById('panelFiles').setAttribute('aria-hidden', t === 'files' ? 'false' : 'true');
   document.getElementById('panelClip').setAttribute('aria-hidden', t === 'clip' ? 'false' : 'true');
   if (t === 'clip') loadClips();
+  else loadList(currentPath, true);
 }
 
 function updateDisk(disk) {
@@ -70,16 +97,36 @@ function updateDisk(disk) {
     `可用 ${fmtBytes(disk.free_bytes)} / 总计 ${fmtBytes(disk.total_bytes)} (${disk.use_pct})`;
 }
 
-async function loadList(path) {
+async function loadList(path, silent) {
+  const reqPath = path || '';
   try {
-    const d = await requestJson('/api/list?path=' + encodeURIComponent(path || ''), undefined, '加载失败');
-    currentPath = d.path || '';
-    currentItems = d.items || [];
-    updateDisk(d.disk);
-    renderCrumbs();
-    renderList();
+    const d = await requestJson('/api/list?path=' + encodeURIComponent(reqPath), undefined, '加载失败');
+    if (silent && reqPath !== currentPath) return true;
+    const nextPath = d.path || '';
+    const nextItems = d.items || [];
+    const nextSig = listSig(nextPath, nextItems);
+    const nextDisk = diskSig(d.disk);
+    if (nextDisk && nextDisk !== lastDiskSig) {
+      lastDiskSig = nextDisk;
+      updateDisk(d.disk);
+    }
+    if (!silent || nextSig !== lastListSig) {
+      let added = 0;
+      if (silent && lastListSig && reqPath === currentPath && activeUploads === 0) {
+        const prevPaths = new Set(currentItems.map(it => it.path));
+        added = nextItems.filter(it => !prevPaths.has(it.path)).length;
+      }
+      currentPath = nextPath;
+      currentItems = nextItems;
+      lastListSig = nextSig;
+      renderCrumbs();
+      renderList();
+      if (added > 0) toast('发现 ' + added + ' 个新项目');
+    }
+    return true;
   } catch (e) {
-    toast((e && e.message) || '加载失败');
+    if (!silent) toast((e && e.message) || '加载失败');
+    return false;
   }
 }
 
@@ -239,6 +286,13 @@ function uploadFiles(files) {
 
     const xhr = new XMLHttpRequest();
     const startTs = Date.now();
+    activeUploads++;
+    let done = false;
+    const finishUpload = () => {
+      if (done) return;
+      done = true;
+      if (activeUploads > 0) activeUploads--;
+    };
     xhr.open('POST', `/api/upload?path=${encodeURIComponent(currentPath)}&name=${encodeURIComponent(file.name)}`);
     xhr.setRequestHeader('X-Landrop', '1');
     xhr.upload.onprogress = (ev) => {
@@ -250,6 +304,7 @@ function uploadFiles(files) {
       label.textContent = `${file.name} - ${pct}% (${speed})`;
     };
     xhr.onload = () => {
+      finishUpload();
       try {
         const d = JSON.parse(xhr.responseText);
         if (d.ok) {
@@ -264,7 +319,7 @@ function uploadFiles(files) {
         label.textContent = `${file.name} - 上传异常`;
       }
     };
-    xhr.onerror = () => { label.textContent = `${file.name} - 网络错误`; };
+    xhr.onerror = () => { finishUpload(); label.textContent = `${file.name} - 网络错误`; };
     xhr.send(file);
   });
 }
@@ -288,14 +343,18 @@ document.getElementById('fileInput').addEventListener('change', (e) => {
   e.target.value = '';
 });
 
-async function loadClips() {
+async function loadClips(silent) {
   try {
     const d = await requestJson('/api/clip', undefined, '加载失败');
-    const box = document.getElementById('clipList');
     const items = d.items || [];
+    const nextSig = clipSig(items);
+    if (silent && nextSig === lastClipSig) return true;
+    lastClipSig = nextSig;
+    const box = document.getElementById('clipList');
     if (!items.length) {
       box.innerHTML = '<div class="card empty">暂无快传记录</div>';
-      return;
+      window._clips = [];
+      return true;
     }
     box.innerHTML = items.map((c, idx) => `
     <div class="clip-item">
@@ -310,8 +369,10 @@ async function loadClips() {
     </div>
   `).join('');
     window._clips = items;
+    return true;
   } catch (e) {
-    toast((e && e.message) || '加载失败');
+    if (!silent) toast((e && e.message) || '加载失败');
+    return false;
   }
 }
 
@@ -426,4 +487,44 @@ on('btnClearClips', 'click', () => clearClips());
 on('btnSendClip', 'click', () => sendClip());
 on('previewModal', 'click', (e) => { if (e.target === e.currentTarget) closePreview(); });
 on('btnClosePreview', 'click', () => closePreview());
-loadList('');
+function nextPollDelay() {
+  if (pollFailCount <= 0) return POLL_INTERVAL_MS;
+  return Math.min(POLL_MAX_BACKOFF_MS, POLL_INTERVAL_MS * Math.pow(2, Math.min(pollFailCount, 4)));
+}
+
+function schedulePoll(delayMs) {
+  if (pollTimer) {
+    clearTimeout(pollTimer);
+    pollTimer = null;
+  }
+  pollTimer = setTimeout(runPoll, delayMs);
+}
+
+async function runPoll() {
+  pollTimer = null;
+  if (document.hidden || pollInFlight) {
+    if (!document.hidden) schedulePoll(POLL_INTERVAL_MS);
+    return;
+  }
+  pollInFlight = true;
+  const ok = activeTab === 'clip' ? await loadClips(true) : await loadList(currentPath, true);
+  pollInFlight = false;
+  pollFailCount = ok ? 0 : (pollFailCount + 1);
+  if (!document.hidden) schedulePoll(nextPollDelay());
+}
+
+document.addEventListener('visibilitychange', () => {
+  if (document.hidden) {
+    if (pollTimer) {
+      clearTimeout(pollTimer);
+      pollTimer = null;
+    }
+  } else {
+    runPoll();
+  }
+});
+window.addEventListener('focus', () => {
+  if (!document.hidden && !pollInFlight) runPoll();
+});
+
+loadList('').then(() => schedulePoll(POLL_INTERVAL_MS));
