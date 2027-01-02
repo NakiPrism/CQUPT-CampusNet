@@ -108,6 +108,7 @@ return view.extend({
 		var ipv6Mw = E('input', { type: 'checkbox', checked: g.ipv6_multiwan !== false ? '' : null });
 		var downM = E('input', { type: 'number', class: 'cbi-input-text', min: 1, max: 10000, value: g.default_down_mbit || 50 });
 		var upM = E('input', { type: 'number', class: 'cbi-input-text', min: 1, max: 10000, value: g.default_up_mbit || 50 });
+		var lineCount = (res[0] && Array.isArray(res[0].lines)) ? res[0].lines.length : 0;
 
 		var interval = E('input', { type: 'number', class: 'cbi-input-text', min: 10, max: 3600, value: g.check_interval || 60 });
 		var maxPar = E('input', { type: 'number', class: 'cbi-input-text', min: 1, max: 8, value: g.max_parallel || 4 });
@@ -233,7 +234,33 @@ return view.extend({
 				cn.field('CAKE 优先级调度模式', cakeDs),
 				cn.field('CAKE 目标 RTT 窗口', cakeRtt, '校园网到国内骨干约 10–30ms，设为 30ms 可更快压制满载排队延迟'),
 				cn.field('新增线路自动启用 IPv6 多线聚合', ipv6Mw, '创建虚拟线时自动配置配套 DHCPv6（唯一 DUID-LL）并加入 mwan3 balanced6'),
-				cn.field('默认每线上下行带宽 (Mbps)', E('div', { class: 'cn-inline' }, [downM, upM]), '1–10000；单条线路可在「线路与认证」里单独覆盖', errs.bandwidth),
+				cn.field('默认每线上下行带宽 (Mbps)', E('div', { class: 'cn-inline' }, [
+					downM,
+					upM,
+					E('button', {
+						type: 'button',
+						class: 'btn cbi-button-action',
+						click: function (ev) {
+							var bwErr = cn.intError('默认带宽', downM.value, 1, 10000) || cn.intError('默认带宽', upM.value, 1, 10000);
+							errs.bandwidth.textContent = bwErr || '';
+							if (bwErr) return;
+							var d = parseInt(downM.value, 10);
+							var u = parseInt(upM.value, 10);
+							var btn = ev.currentTarget;
+							cn.confirmDialog(
+								'一键应用到全部线路',
+								'将全部 ' + lineCount + ' 条线路及全局默认的下行 / 上行 CAKE 带宽统一设为 ' + d + ' / ' + u + ' Mbps，并立即触发流控同步？',
+								'确认应用'
+							).then(function (ok) {
+								if (!ok) return;
+								cn.run(btn, api.applyBandwidthAll(d, u), {
+									ok: function (r) { return '已将全部 ' + (r.count != null ? r.count : lineCount) + ' 条线路及全局默认值统一为 ' + d + ' / ' + u + ' Mbps'; },
+									fail: '批量修改失败'
+								});
+							});
+						}
+					}, '应用到全部线路')
+				]), '1–10000；「保存并应用」仅改默认值，点「应用到全部线路」会覆盖所有现有线路', errs.bandwidth),
 			]),
 			E('div', { class: 'cbi-section' }, [
 				E('h3', {}, '并行探测、自愈与重连策略'),

@@ -174,9 +174,9 @@ check('common returns a class', typeof CommonClass === 'function');
 const cn = new CommonClass();
 const members = ['api', 'init', 'fmtBytes', 'fmtRate', 'fmtUptime', 'terminalBadge', 'statusBadge', 'notify', 'isOk', 'notifyResult', 'run', 'field', 'makeInput', 'makeSelect', 'copyText', 'confirmDialog'];
 for (const m of members) check('common member ' + m, typeof cn[m] !== 'undefined');
-const methods = ['status', 'lines', 'logs', 'diagnose', 'diag_bundle', 'import_existing', 'save_global', 'save_line', 'line_add', 'line_delete', 'pair_slot', 'login', 'logout', 'self_online', 'kick_session', 'kick_and_login', 'pause_line', 'resume_line', 'renew_dhcp', 'login_all', 'traffic_sync', 'select_portal', 'clear_portal'];
+const methods = ['status', 'lines', 'logs', 'diagnose', 'diag_bundle', 'import_existing', 'save_global', 'apply_bandwidth_all', 'save_line', 'line_add', 'line_delete', 'pair_slot', 'login', 'logout', 'self_online', 'kick_session', 'kick_and_login', 'pause_line', 'resume_line', 'renew_dhcp', 'login_all', 'traffic_sync', 'select_portal', 'clear_portal'];
 const apiMethods = Object.keys(cn.api).map(function (k) { return cn.api[k].spec.method; }).sort();
-check('api exposes exactly the 23 RPC methods', JSON.stringify(apiMethods) === JSON.stringify(methods.slice().sort()), JSON.stringify(apiMethods));
+check('api exposes exactly the 24 RPC methods', JSON.stringify(apiMethods) === JSON.stringify(methods.slice().sort()), JSON.stringify(apiMethods));
 for (const k of Object.keys(cn.api)) check('api.' + k + ' -> ' + cn.api[k].spec.method, cn.api[k].spec.object === 'luci.campusnet');
 check('save_global params count', cn.api.saveGlobal.spec.params.length === 27, String(cn.api.saveGlobal.spec.params.length));
 check('save_line params count', cn.api.saveLine.spec.params.length === 13);
@@ -683,6 +683,31 @@ check('new line bad mac blocked', calls.length === 0 && errOf(nm2, 6).textConten
 	await tick();
 	check('log refresh called', calls.length === 1 && calls[0].method === 'logs');
 	check('log refresh rendered', logPre.textContent.indexOf('新日志') >= 0 && logCount.textContent.indexOf('显示 1 / 1 行') >= 0);
+	globalThis.__nextRpcResponse = null;
+
+	// apply bandwidth to all lines: invalid blocked, cancel ignored, ok calls RPC with numbers
+	const applyAllBtn = fCtl(s2, 6).children[2];
+	fCtl(s2, 6).children[0].value = '0';
+	calls.length = 0; modals.length = 0;
+	applyAllBtn.attrs.click({ currentTarget: applyAllBtn });
+	check('apply_bandwidth_all invalid blocked', calls.length === 0 && modals.length === 0 && fErr(s2, 6).textContent.indexOf('1–10000') >= 0);
+
+	fCtl(s2, 6).children[0].value = '50';
+	fCtl(s2, 6).children[1].value = '48';
+	calls.length = 0; modals.length = 0; notes.length = 0;
+	applyAllBtn.attrs.click({ currentTarget: applyAllBtn });
+	check('apply_bandwidth_all opens confirm modal', modals.length === 1 && modals[0].title === '一键应用到全部线路');
+	dialogCancel();
+	await tick();
+	check('apply_bandwidth_all cancel does nothing', calls.length === 0);
+
+	modals.length = 0;
+	globalThis.__nextRpcResponse = { ok: true, count: 2, down_mbit: 50, up_mbit: 48 };
+	applyAllBtn.attrs.click({ currentTarget: applyAllBtn });
+	dialogOk();
+	await tick();
+	check('apply_bandwidth_all called with numbers', calls.length === 1 && calls[0].method === 'apply_bandwidth_all' && calls[0].args[0] === 50 && calls[0].args[1] === 48, JSON.stringify(calls));
+	check('apply_bandwidth_all notification', notes.some(function (n) { return n.text.indexOf('全部 2 条线路') >= 0 && n.text.indexOf('50 / 48') >= 0; }));
 	globalThis.__nextRpcResponse = null;
 
 	// api call passthrough

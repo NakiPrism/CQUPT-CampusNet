@@ -24,6 +24,10 @@ var api = {
 			'cake_diffserv', 'cake_rtt', 'ipv6_multiwan', 'default_down_mbit', 'default_up_mbit', 'check_interval', 'max_parallel',
 			'auto_dhcp_recover', 'jitter_max', 'fail_threshold', 'max_backoff', 'require_https', 'enabled']
 	}),
+	applyBandwidthAll: rpc.declare({
+		object: OBJ, method: 'apply_bandwidth_all',
+		params: ['down_mbit', 'up_mbit']
+	}),
 	saveLine: rpc.declare({
 		object: OBJ, method: 'save_line',
 		params: ['iface', 'enabled', 'auto_reauth', 'owner', 'account', 'password', 'isp', 'terminal', 'protocol', 'mac', 'weight', 'down_mbit', 'up_mbit']

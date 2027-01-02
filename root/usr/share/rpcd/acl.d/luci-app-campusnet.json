@@ -11,7 +11,7 @@
 		"write": {
 			"ubus": {
 				"luci.campusnet": [
-					"save_global", "save_line", "line_add", "line_delete", "pair_slot",
+					"save_global", "apply_bandwidth_all", "save_line", "line_add", "line_delete", "pair_slot",
 					"import_existing", "login", "logout", "kick_and_login", "kick_session",
 					"pause_line", "resume_line", "renew_dhcp", "login_all", "traffic_sync",
 					"select_portal", "clear_portal"

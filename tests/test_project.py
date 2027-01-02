@@ -1,11 +1,11 @@
-"""Offline verification suite for campusnet-ax6000 v3.0.19."""
+"""Offline verification suite for campusnet-ax6000 v3.0.20."""
 import base64, hashlib, io, json, re, shutil, subprocess, tarfile, zlib
 from pathlib import Path
 from unittest import SkipTest
 
 ROOT = Path(__file__).resolve().parents[1]
-EXPECTED_VERSION = '3.0.19'
-EXPECTED_PKGVER = '3.0.19-r1'
+EXPECTED_VERSION = '3.0.20'
+EXPECTED_PKGVER = '3.0.20-r1'
 
 
 def xor_hex(s, key=0x29):
@@ -744,7 +744,7 @@ def test_frontend_shared_module():
     methods = re.findall(r"method: '([a-z_]+)'", cm)
     assert sorted(methods) == sorted([
         'status', 'lines', 'logs', 'diagnose', 'diag_bundle', 'import_existing', 'save_global',
-        'save_line', 'line_add', 'line_delete', 'pair_slot', 'login', 'logout', 'self_online',
+        'apply_bandwidth_all', 'save_line', 'line_add', 'line_delete', 'pair_slot', 'login', 'logout', 'self_online',
         'kick_session', 'kick_and_login', 'pause_line', 'resume_line', 'renew_dhcp', 'login_all',
         'traffic_sync', 'select_portal', 'clear_portal',
     ]), methods
@@ -955,7 +955,7 @@ def test_frontend_rpc_contract():
     acl = json.loads((ROOT / 'root/usr/share/rpcd/acl.d/luci-app-campusnet.json').read_text(encoding='utf-8'))
 
     key_to_method = dict(re.findall(r"([A-Za-z]+): rpc\.declare\(\{\s*object: OBJ, method: '([a-z_]+)'", cm))
-    assert len(key_to_method) == 23, key_to_method
+    assert len(key_to_method) == 24, key_to_method
 
     methods_block = rpcd.split('const methods = {')[1].split('\n};')[0]
     rpcd_methods = set(re.findall(r'^\t([a-z_]+)\s*:', methods_block, re.M))
@@ -1059,6 +1059,17 @@ def test_traffic_detect_cache():
     assert rpcd.count('invalidate_detect_cache();') >= 2
 
 
+def test_apply_bandwidth_all_contract():
+    rpcd = (ROOT / 'root/usr/libexec/rpcd/luci.campusnet').read_text(encoding='utf-8')
+    assert 'apply_bandwidth_all: {' in rpcd
+    assert "else if (method == 'apply_bandwidth_all')" in rpcd
+    assert 'validate_line_metrics({ down_mbit: args.down_mbit, up_mbit: args.up_mbit })' in rpcd
+    assert "try_lock('topology')" in rpcd.split("else if (method == 'apply_bandwidth_all')")[1].split('} else if')[0]
+    sj = (ROOT / 'root/www/luci-static/resources/view/campusnet/settings.js').read_text(encoding='utf-8')
+    assert 'api.applyBandwidthAll(d, u)' in sj
+    assert '应用到全部线路' in sj
+
+
 def test_frontend_smoke():
     node = shutil.which('node')
     if not node:
@@ -1099,6 +1110,7 @@ if __name__ == '__main__':
         test_frontend_ux_polish,
         test_low_priority_cleanup,
         test_traffic_detect_cache,
+        test_apply_bandwidth_all_contract,
         test_frontend_smoke,
     ):
         try:

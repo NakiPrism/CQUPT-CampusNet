@@ -262,6 +262,10 @@ const methods = {
 		require_https: true,
 		enabled: true,
 	},
+	apply_bandwidth_all: {
+		down_mbit: 0,
+		up_mbit: 0,
+	},
 	save_line: {
 		iface: 'string',
 		enabled: true,
@@ -476,6 +480,47 @@ if (method == 'status' || method == 'lines') {
 	// The daemon reloads config and owns traffic/CAKE sync after HUP; doing it
 	// here too would run `nft`/`tc` twice (and race with the daemon).
 	reply({ ok: true });
+} else if (method == 'apply_bandwidth_all') {
+	if (args.down_mbit == null && args.up_mbit == null) {
+		reply({ ok: false, error: '请指定下行或上行带宽' });
+		exit(0);
+	}
+	let metric_err = validate_line_metrics({ down_mbit: args.down_mbit, up_mbit: args.up_mbit });
+	if (metric_err) {
+		reply({ ok: false, error: metric_err });
+		exit(0);
+	}
+	let lk = try_lock('topology');
+	if (!lk) {
+		reply({ ok: false, error: '线路正在变更中，请稍后重试' });
+		exit(0);
+	}
+	let d = args.down_mbit != null ? int(args.down_mbit) : null;
+	let u = args.up_mbit != null ? int(args.up_mbit) : null;
+	let count = 0;
+	try {
+		let cfg = load_config();
+		let ctx = cursor();
+		if (d != null && d > 0) ctx.set('campusnet', 'main', 'default_down_mbit', to_str(d));
+		if (u != null && u > 0) ctx.set('campusnet', 'main', 'default_up_mbit', to_str(u));
+		for (let l in cfg.lines) {
+			if (!ctx.get('campusnet', l.name)) continue;
+			if (d != null) ctx.set('campusnet', l.name, 'down_mbit', d > 0 ? to_str(d) : '');
+			if (u != null) ctx.set('campusnet', l.name, 'up_mbit', u > 0 ? to_str(u) : '');
+			count++;
+		}
+		ctx.commit('campusnet');
+	} catch (e) {
+		release_lock(lk);
+		reply({ ok: false, error: '批量更新失败: ' + to_str(e) });
+		exit(0);
+	}
+	release_lock(lk);
+	invalidate_detect_cache();
+	notify_daemon('HUP');
+	log_msg('info', sprintf('已批量更新 %d 条线路上下行带宽 (%s/%s Mbps)',
+		count, d == null ? '-' : to_str(d), u == null ? '-' : to_str(u)));
+	reply({ ok: true, count, down_mbit: d, up_mbit: u });
 } else if (method == 'save_line') {
 	let iface = args.iface;
 	if (!is_safe_iface(iface)) {
